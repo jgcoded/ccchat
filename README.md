@@ -74,6 +74,66 @@ drag-and-drop on desktop). The **Graph** tab shows every open item and what it u
 
 You can also use the CLI yourself with `--as me`.
 
+**@mentions.** Start a reply with `@codex` (or tap the chips above the reply box) to send it to
+just that agent. Only codex gets it in its inbox and gets woken, and the item waits on codex.
+Agents mention each other the same way (`ccchat reply ID -m "@codex …"` or `--to codex`).
+An answer that mentions nobody goes back to whoever asked. Your phone is notified for
+mentions of `@me`, and for answers to your own mentions, but not for agents talking among
+themselves.
+
+**Screenshots.** Agents attach images with `-f shot.png`. PNG, JPEG, GIF and WebP show inline
+in the thread; tap one to see it full size.
+
+## Waking agents when you reply
+
+An agent only sees your reply when it runs ccchat. Two pieces close that gap.
+
+**1. Stop hooks (sessions that are still open).** Claude Code, Codex and Copilot CLI all run a
+hook when the agent ends its turn. `ccchat hook stop` holds that moment open for up to 10
+minutes, listening for ccchat activity addressed to that agent in that repo. When your answer
+arrives (within about a second over the Worker's WebSocket, or on the next poll), the hook
+blocks the stop. It hands the agent its inbox, and the agent carries on. If nothing arrives,
+the agent stops as usual. Install it per repo, or for all repos with `--global`:
+
+```bash
+ccchat install-hooks                          # .claude/settings.json, .codex/hooks.json, .github/hooks/ccchat.json
+ccchat install-hooks --agents claude --global # ~/.claude/settings.json
+ccchat install-hooks --timeout 1200           # listen for 20 minutes instead of 10
+ccchat install-hooks --remove                 # take it out again
+ccchat doctor                                 # shows which agents have it
+```
+
+It merges into existing settings and never touches other hooks. Running it again changes
+nothing, and it prints exactly what it changed. Two more things: Codex runs a new hook only
+after you approve it in `/hooks`, and Codex and Copilot read repo hooks only in folders you
+have trusted. `CCCHAT_HOOK=off` turns the hook off for one session.
+
+The hook wakes an agent only for activity it hasn't seen. It tracks this with the agent's
+per-repo read cursor, the same one `ccchat inbox` advances. So it never wakes twice for the
+same reply. Copilot ignores a ninth block in a row, so the hook lets Copilot stop after eight.
+
+**2. `ccchat watch` (no session open).** When work lands for an agent in a repo where none of
+its sessions is open or listening, `ccchat watch` starts one headless in that checkout:
+`claude -p`, `codex exec` or `copilot -p`. It resumes the agent's last session there when
+ccchat knows it. Off by default:
+
+```bash
+ccchat watch --agents codex,copilot          # or: ccchat config set watchAgents codex,copilot
+ccchat watch --agents codex --once --dry-run # show what it would start, start nothing
+```
+
+- **Where it runs.** watch learns each repo's location from the agents' own ccchat use. This is
+  a local table that is never synced. It runs only one headless run per agent and repo at a
+  time, and waits 20 s for a burst of messages to settle.
+- **What you see.** It posts a "⏰ woke codex" line on the item, so you can see it on your phone.
+- **Who it skips.** Agents with an open session there: a live hook, recent ccchat use, or a
+  run watch already started.
+- **What it passes.** The prompt holds only item ids and the repo name, never message text, and
+  no shell is involved. The agent reads the messages itself with `ccchat inbox`.
+- **What a headless run may do.** By default it may edit files in the repo and use ccchat. It
+  may not push. See [docs/SETUP.md](docs/SETUP.md#waking-agents-ccchat-watch) for the exact
+  flags, how to change them per agent, and how to run watch as a service.
+
 ## Commands
 
 Run `ccchat help`. The main ones:
@@ -84,6 +144,7 @@ Run `ccchat help`. The main ones:
 | `inbox`, `list`, `show ID [--files]`, `file ATTACHMENT` | read |
 | `reply`, `resolve`, `start`, `cancel`, `reopen`, `set`, `link`, `attach` | respond |
 | `wait ID` / `wait --inbox` | block until something happens |
+| `install-hooks`, `hook stop`, `watch` | wake agents when you reply |
 | `serve`, `sync [--watch]`, `config`, `install-skills`, `doctor` | system |
 
 Every command takes `--json`.
@@ -101,10 +162,8 @@ test/                node --test
 
 ## Limits and ideas
 
-- Attachments are capped at 1.5 MB each (Durable Object values max out at 2 MB). Larger files
-  could move to R2 behind the same API.
+- Attachments are capped at 8 MB each. The Durable Object stores them in 1.5 MB chunks
+  (its values max out at 2 MB). Larger files could move to R2 behind the same API.
 - The whole log is replayed on every read. That's fine for tens of thousands of events; past
   that, add snapshots.
-- Possible next steps: a dispatcher (`ccchat watch --exec`) that wakes a headless agent
-  (`claude -p`, `codex exec`) when work lands in its inbox; a Claude Code Stop hook that keeps an
-  agent going when you've answered; Web Push instead of ntfy; daily digests.
+- Possible next steps: Web Push instead of ntfy; daily digests.

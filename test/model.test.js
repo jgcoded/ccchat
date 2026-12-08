@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildState, makeEvent, validateEvent, normalizeId, expandTo } from '../web/model.js';
+import { buildState, makeEvent, validateEvent, normalizeId, expandTo, parseMentions, messageIsFor } from '../web/model.js';
 
 const create = (actor, data, ts) => makeEvent(actor, 'item.create', { title: 't', kind: 'question', to: ['me'], ...data }, ts);
 
@@ -76,4 +76,65 @@ test('helpers', () => {
   assert.equal(normalizeId('D7KQ2M'), 'D-7KQ2M');
   assert.deepEqual(expandTo(['agents'], 'claude').sort(), ['codex', 'copilot']);
   assert.deepEqual(expandTo(['all'], 'me').sort(), ['claude', 'codex', 'copilot']);
+});
+
+// ---------------------------------------------------------------- @mentions
+
+test('mentions: only known actors and groups count', () => {
+  assert.deepEqual(parseMentions('@codex can you check? cc @Claude.'), ['codex', 'claude']);
+  assert.deepEqual(parseMentions('mail me@example.com, ping @stranger, see a/@codex'), []);
+  assert.deepEqual(parseMentions('@agents then @all then @codex @codex'), ['agents', 'all', 'codex']);
+  assert.deepEqual(parseMentions('@devin hi', ['me', 'claude', 'devin']), ['devin']);
+});
+
+test('mentions: a reply to one agent waits on that agent only, and its answer comes back', () => {
+  const evs = [create('claude', { id: 'Q-BBBBB' }, 1)]; // claude asks me
+  evs.push(makeEvent('me', 'message.add', { id: 'M-1', item_id: 'Q-BBBBB', body: '@codex can you check the spacing?' }, 2));
+  const st = buildState(evs);
+  assert.deepEqual(st.items.get('Q-BBBBB').waiting_on, ['codex']);
+  const m = st.messages.get('M-1');
+  assert.deepEqual(m.mentions, ['codex']);
+  assert.equal(messageIsFor(m, 'codex', st.actors), true);
+  assert.equal(messageIsFor(m, 'claude', st.actors), false);
+  // codex answers without mentioning anyone: the ball goes back to me, who asked
+  evs.push(makeEvent('codex', 'message.add', { id: 'M-2', item_id: 'Q-BBBBB', body: 'looks fine' }, 3));
+  assert.deepEqual(buildState(evs).items.get('Q-BBBBB').waiting_on, ['me']);
+});
+
+test('mentions: agents mention each other', () => {
+  // claude asked me, then pulls codex in; codex's answer goes to claude, not to me
+  const evs = [create('claude', { id: 'Q-CCCCC' }, 1)];
+  evs.push(makeEvent('claude', 'message.add', { id: 'M-1', item_id: 'Q-CCCCC', body: '@codex does the API already do this?' }, 2));
+  assert.deepEqual(buildState(evs).items.get('Q-CCCCC').waiting_on, ['codex']);
+  evs.push(makeEvent('codex', 'message.add', { id: 'M-2', item_id: 'Q-CCCCC', body: 'yes, since v2' }, 3));
+  let it = buildState(evs).items.get('Q-CCCCC');
+  assert.deepEqual(it.waiting_on, ['claude']);
+  assert.equal(it.reply_to, 'claude');
+  // claude goes on without a mention: back to the normal ping-pong with me
+  evs.push(makeEvent('claude', 'message.add', { id: 'M-3', item_id: 'Q-CCCCC', body: 'great, ok to ship?' }, 4));
+  it = buildState(evs).items.get('Q-CCCCC');
+  assert.deepEqual(it.waiting_on, ['me']);
+  assert.equal(it.reply_to, null);
+
+  // a task stays with its assignee and adds whoever is mentioned, then whoever is answered
+  const t = [create('me', { id: 'T-DDDDD', kind: 'task', to: ['codex'] }, 1)];
+  t.push(makeEvent('codex', 'message.add', { id: 'M-4', item_id: 'T-DDDDD', body: '@claude which schema?' }, 2));
+  assert.deepEqual(buildState(t).items.get('T-DDDDD').waiting_on, ['codex', 'claude']);
+  t.push(makeEvent('claude', 'message.add', { id: 'M-5', item_id: 'T-DDDDD', body: 'v3' }, 3));
+  assert.deepEqual(buildState(t).items.get('T-DDDDD').waiting_on, ['codex']);
+});
+
+test('system lines ("woke codex") never move the ball or count as news', () => {
+  const evs = [
+    create('claude', { id: 'Q-EEEEE' }, 1),
+    makeEvent('me', 'message.add', { id: 'M-1', item_id: 'Q-EEEEE', body: '@codex look' }, 2),
+    makeEvent('codex', 'message.add', { id: 'M-2', item_id: 'Q-EEEEE', body: '⏰ woke codex', system: true }, 3),
+  ];
+  const st = buildState(evs);
+  const it = st.items.get('Q-EEEEE');
+  assert.deepEqual(it.waiting_on, ['codex']);
+  assert.equal(it.last_speaker, 'me');
+  assert.deepEqual(st.messages.get('M-2').mentions, []);
+  assert.equal(messageIsFor(st.messages.get('M-2'), 'me', st.actors), false);
+  assert.match(validateEvent(makeEvent('codex', 'message.add', { id: 'M-3', item_id: 'Q-EEEEE', body: 'x', system: 'yes' })), /system/);
 });

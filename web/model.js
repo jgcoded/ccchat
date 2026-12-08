@@ -28,9 +28,28 @@ const UPDATABLE = ['title', 'body', 'to', 'priority', 'status', 'resolution', 'c
 export const LIMITS = {
   title: 300,
   body: 100_000,
-  attachment: 1_500_000, // bytes; Durable Object SQLite values are capped at 2 MB
+  attachment: 8_000_000, // bytes; the Worker stores anything over 1.5 MB in chunks (DO values max out at 2 MB)
   options: 12,
 };
+
+// ---------------------------------------------------------------- mentions
+
+const MENTION_RE = /(^|[^\w@./-])@([a-z0-9][a-z0-9_.-]{0,31})/gi;
+
+/**
+ * "@codex can you…" -> ['codex']. Only known actors (plus the groups "agents" and "all")
+ * count, so e-mail addresses and handles of strangers are ignored. A message that mentions
+ * someone goes to just them: only they get it as new activity, and the item waits on them.
+ */
+export function parseMentions(text, actors = DEFAULT_ACTORS) {
+  const known = new Set([...actors, 'all', 'agents']);
+  const out = [];
+  for (const m of String(text || '').matchAll(MENTION_RE)) {
+    const name = m[2].toLowerCase().replace(/[.-]+$/, '');
+    if (known.has(name) && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------- ids
 
@@ -96,6 +115,7 @@ export function validateEvent(e) {
     case 'message.add':
       if (!isStr(d.id, 32) || !isStr(d.item_id, 32)) return 'message id and item_id required';
       if (!isStr(d.body ?? '', LIMITS.body)) return 'message too long';
+      if (d.system != null && typeof d.system !== 'boolean') return 'system must be true or false';
       return null;
     case 'edge.add':
     case 'edge.remove':
@@ -161,6 +181,8 @@ function applyEvent(s, e) {
         updated_at: e.ts,
         last_activity: e.ts,
         last_speaker: e.actor,
+        last_mentions: [],
+        reply_to: null,
         messages: [],
         attachments: [],
         seq: e._rowid ?? e.seq ?? null,
@@ -202,19 +224,30 @@ function applyEvent(s, e) {
       if (s.messages.has(d.id)) return;
       const item = s.items.get(d.item_id);
       if (!item) return void s.orphans.push(e);
+      // system: bookkeeping such as "woke codex". Shown in the thread, but it is nobody's turn
+      // because of it, and it mentions no one.
+      const system = d.system === true;
       const m = {
         id: d.id,
         item_id: d.item_id,
         author: e.actor,
         body: d.body || '',
         attachments: d.attachments || [],
+        mentions: system ? [] : parseMentions(d.body, s.actors),
+        system,
         ts: e.ts,
         seq: e._rowid ?? e.seq ?? null,
       };
       s.messages.set(m.id, m);
       item.messages.push(m);
       item.last_activity = Math.max(item.last_activity, e.ts);
-      item.last_speaker = e.actor;
+      if (!system) {
+        // Answering a mention without mentioning anyone hands the ball back to whoever asked.
+        const asked = expandTo(item.last_mentions, item.last_speaker, s.actors);
+        item.reply_to = !m.mentions.length && asked.includes(e.actor) && item.last_speaker !== e.actor ? item.last_speaker : null;
+        item.last_speaker = e.actor;
+        item.last_mentions = m.mentions;
+      }
       return;
     }
     case 'edge.add':
@@ -256,8 +289,17 @@ function computeWaitingOn(item, actors, blocked) {
   if (CLOSED.has(item.status)) return [];
   if (item.kind === 'note') return [];
   const to = expandTo(item.to, null, actors);
-  if (item.kind === 'task') return to.length ? to : [item.from];
   const last = item.last_speaker;
+  // "@codex what do you think?" hands the ball to codex, and codex's answer hands it back
+  // (a task also stays with its assignees).
+  const mentioned = expandTo(item.last_mentions, last, actors);
+  const back = item.reply_to && item.reply_to !== last ? [item.reply_to] : [];
+  if (item.kind === 'task') {
+    const owners = to.length ? to : [item.from];
+    return [...new Set([...owners, ...mentioned, ...back])];
+  }
+  if (mentioned.length) return mentioned;
+  if (back.length) return back;
   if (last !== item.from && to.includes(last)) return [item.from];
   const waiting = to.filter((a) => a !== last);
   return waiting.length ? waiting : blocked ? [] : [item.from];
@@ -360,8 +402,14 @@ export function isInvolved(item, actor, actors) {
   return (
     item.from === actor ||
     expandTo(item.to, null, actors).includes(actor) ||
-    item.messages.some((m) => m.author === actor)
+    item.messages.some((m) => m.author === actor || (m.mentions?.length && expandTo(m.mentions, null, actors).includes(actor)))
   );
+}
+
+/** A message that @mentions anyone is addressed to just them. */
+export function messageIsFor(message, actor, actors) {
+  if (!message || message.system) return false;
+  return !message.mentions?.length || expandTo(message.mentions, null, actors).includes(actor);
 }
 
 export function age(ts, now = Date.now()) {

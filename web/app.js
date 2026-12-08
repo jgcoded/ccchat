@@ -1,6 +1,6 @@
 import {
   KINDS, HUMAN, AGENTS, CLOSED, PRIORITIES, buildState, makeEvent, newItemId, newMessageId, newAttachmentId,
-  byImpact, age, statusLabel, expandTo,
+  byImpact, age, statusLabel, expandTo, parseMentions,
 } from './model.js';
 import { markdown, esc } from './md.js';
 import { Graph } from './graph.js';
@@ -297,7 +297,8 @@ function ensureThreadShell() {
   t.innerHTML = `<div class="head" id="tHead"></div><div class="scroll" id="tBody"></div>
   <div class="composer" id="tComposer">
     <div class="pending-files" id="pendingFiles"></div>
-    <textarea id="reply" rows="1" placeholder="Reply… (markdown, ⌘/Ctrl+Enter to send)"></textarea>
+    <div class="mention-row" id="mentionRow"></div>
+    <textarea id="reply" rows="1" placeholder="Reply… (markdown, @codex to send it to just codex, ⌘/Ctrl+Enter to send)"></textarea>
     <div class="row">
       <button class="btn small" type="button" id="attachBtn" title="Attach files">📎</button>
       <input type="file" id="fileInput" multiple hidden>
@@ -311,6 +312,7 @@ function ensureThreadShell() {
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, innerHeight * 0.4) + 'px';
     S.drafts.set(S.selected, ta.value);
+    renderMentionRow();
   });
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendReply(false); } });
   $('#send').onclick = () => sendReply(false);
@@ -321,6 +323,28 @@ function ensureThreadShell() {
 
 function renderPending() {
   $('#pendingFiles').innerHTML = S.pendingFiles.map((f, i) => `<span class="dep">📎 ${esc(f.name)} <button class="x" data-unpend="${i}" type="button">×</button></span>`).join('');
+}
+
+// @mentions: tap a name to address the reply to just them (tap again to take it out).
+function mentionables() {
+  return [...new Set([...AGENTS, ...S.st.actors.filter((a) => a !== HUMAN)])];
+}
+function renderMentionRow() {
+  const row = $('#mentionRow');
+  if (!row) return;
+  const draft = $('#reply').value;
+  const on = parseMentions(draft, S.st.actors);
+  const who = expandTo(on, HUMAN, S.st.actors);
+  row.innerHTML = mentionables().map((a) => `<button type="button" class="chip mention-chip${on.includes(a) ? ' on' : ''}" data-mention="${esc(a)}">@${esc(a)}</button>`).join('')
+    + `<span class="muted mention-hint">${who.length ? `only ${who.map(esc).join(', ')} will get this` : ''}</span>`;
+}
+function toggleMention(name) {
+  const ta = $('#reply');
+  const re = new RegExp(`(^|\\s)@${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w.-])\\s?`, 'i');
+  ta.value = re.test(ta.value) ? ta.value.replace(re, '$1').replace(/^\s+/, '') : `@${name} ${ta.value}`;
+  S.drafts.set(S.selected, ta.value);
+  renderMentionRow();
+  ta.focus();
 }
 
 let lastThread = null;
@@ -361,7 +385,12 @@ function renderThread() {
     parts.push(`<div class="options"><div class="lbl">${i.closed ? 'Options' : 'Choose an option'}</div>${i.options.map((o, n) => `<button class="opt${i.chosen_option === o ? ' chosen' : ''}" data-opt="${n}" type="button" ${i.closed ? 'disabled' : ''}><span class="n">${n + 1}</span><span>${esc(o)}</span></button>`).join('')}${!i.closed ? '<div class="muted" style="font-size:12px">Anything typed in the reply box is added as your reasoning.</div>' : ''}</div>`);
   }
   const timeline = [
-    ...i.messages.map((m) => ({ ts: m.ts, html: bubble(m.author, m.ts, m.body, m.attachments.map((id) => st.attachments.get(id)).filter(Boolean)) })),
+    ...i.messages.map((m) => ({
+      ts: m.ts,
+      html: m.system
+        ? `<div class="sys">${esc(m.body)} <span class="muted">· ${age(m.ts)} ago</span></div>`
+        : bubble(m.author, m.ts, m.body, m.attachments.map((id) => st.attachments.get(id)).filter(Boolean)),
+    })),
   ];
   if (i.closed) timeline.push({ ts: i.resolved_at, html: `<div class="sys ${i.status === 'resolved' ? 'ok' : ''}">${i.status === 'resolved' ? '✓' : '✕'} ${statusLabel(i)} by <b>${esc(i.resolved_by)}</b> ${age(i.resolved_at)} ago${i.resolution && i.resolution !== k.done ? `: ${esc(i.resolution)}` : ''}</div>` });
   timeline.sort((a, b) => a.ts - b.ts);
@@ -386,6 +415,7 @@ function renderThread() {
     renderPending();
     lastThread = i.id;
   }
+  renderMentionRow();
   $('#sendResolve').textContent = i.closed ? '' : `Send & ${k.verb.toLowerCase()}`;
   $('#sendResolve').classList.toggle('hidden', i.closed || i.options.length > 0);
   $('#waitingNote').innerHTML = i.closed ? '' : i.waiting_on.length ? `waiting on ${i.waiting_on.map((a) => av(a)).join('')}` : '';
@@ -411,17 +441,58 @@ function dependsOn(item, targetId, seen = new Set()) {
 
 function bubble(author, ts, body, files = [], isBody = false, kind = '') {
   const mine = author === HUMAN;
+  const shots = files.filter(isImage);
+  const others = files.filter((a) => !isImage(a));
   return `<div class="msg${mine ? ' mine' : ''}${isBody ? ' body' : ''}">${av(author, true)}<div class="bubble" ${isBody ? `style="--kc:var(--k-${kind})"` : ''}>
     <div class="who"><b>${esc(author)}</b><span>${age(ts)} ago</span></div>
     ${markdown(body)}
-    ${files.length ? `<div class="files">${files.map(fileCard).join('')}</div>` : ''}
+    ${shots.length ? `<div class="shots">${shots.map(shotCard).join('')}</div>` : ''}
+    ${others.length ? `<div class="files">${others.map(fileCard).join('')}</div>` : ''}
   </div></div>`;
 }
 
 const isTextFile = (a) => /^(text\/|application\/json)/.test(a.mime) || /\.(md|txt|json|ya?ml|toml|csv|diff|patch|log)$/i.test(a.name);
 const isImage = (a) => /^image\/(png|jpe?g|gif|webp)$/.test(a.mime);
+const AUTO_IMAGE = 3_000_000; // bigger screenshots wait for a tap (phone data)
 function fileCard(a) {
   return `<div class="file" data-file="${a.id}"><div class="fh">📄<span class="n">${esc(a.name)}</span><span class="muted">${fmtSize(a.size)}</span><button class="btn small" data-open-file="${a.id}" type="button">Open</button></div><div class="fb hidden"></div></div>`;
+}
+// Images show inline in the chat: a placeholder that becomes the picture once loaded
+// (fetched with the same auth as the API, as a blob). Tap to view full screen.
+function shotCard(a) {
+  const f = S.files.get(a.id);
+  return `<button class="shot${f ? ' loaded' : ''}" data-shot="${a.id}" type="button" title="${esc(a.name)} · ${fmtSize(a.size)}">${
+    f ? `<img src="${f.url}" alt="${esc(a.name)}">` : `<span class="ph">🖼 ${esc(a.name)}<br><span class="muted">${fmtSize(a.size)}${a.size > AUTO_IMAGE ? ' · tap to load' : ''}</span></span>`
+  }</button>`;
+}
+async function showShot(el, a) {
+  if (!a || el.classList.contains('loaded') || el.classList.contains('loading')) return;
+  el.classList.add('loading');
+  try {
+    const f = await loadFile(a);
+    el.innerHTML = `<img src="${f.url}" alt="${esc(a.name)}">`;
+    el.classList.add('loaded');
+    el.querySelector('img').addEventListener('load', () => scrollThread(false));
+  } catch (err) {
+    el.querySelector('.ph')?.insertAdjacentHTML('beforeend', `<br><span class="muted">could not load: ${esc(err.message)}</span>`);
+  } finally {
+    el.classList.remove('loading');
+  }
+}
+function openLightbox(a) {
+  const f = S.files.get(a.id);
+  if (!f) return;
+  let lb = $('#lightbox');
+  if (!lb) {
+    document.body.insertAdjacentHTML('beforeend', '<div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Image"><img alt=""><div class="cap"></div></div>');
+    lb = $('#lightbox');
+    lb.addEventListener('click', () => lb.classList.add('hidden'));
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') lb.classList.add('hidden'); });
+  }
+  $('img', lb).src = f.url;
+  $('img', lb).alt = a.name;
+  $('.cap', lb).textContent = `${a.name} · ${fmtSize(a.size)} · tap to close`;
+  lb.classList.remove('hidden');
 }
 
 async function loadFile(a) {
@@ -451,10 +522,14 @@ async function showFile(el, a) {
 }
 
 function loadInlineFiles() {
-  // auto-expand small text files and images: that's usually the content agents are sending you
+  // auto-expand small text files and show images: that's usually what agents are sending you
   document.querySelectorAll('#tBody .file').forEach((el) => {
     const a = S.st.attachments.get(el.dataset.file);
-    if (a && ((isTextFile(a) && a.size < 40000) || (isImage(a) && a.size < 800000))) showFile(el, a);
+    if (a && isTextFile(a) && a.size < 40000) showFile(el, a);
+  });
+  document.querySelectorAll('#tBody .shot:not(.loaded)').forEach((el) => {
+    const a = S.st.attachments.get(el.dataset.shot);
+    if (a && a.size <= AUTO_IMAGE) showShot(el, a);
   });
 }
 
@@ -667,6 +742,13 @@ document.addEventListener('click', async (e) => {
     if (!fb.classList.contains('hidden')) { fb.classList.add('hidden'); of.textContent = 'Open'; return; }
     return showFile(el, S.st.attachments.get(el.dataset.file));
   }
+  const shot = t.closest('[data-shot]');
+  if (shot) {
+    const at = S.st.attachments.get(shot.dataset.shot);
+    return shot.classList.contains('loaded') ? openLightbox(at) : showShot(shot, at);
+  }
+  const men = t.closest('[data-mention]');
+  if (men) return toggleMention(men.dataset.mention);
   const unp = t.closest('[data-unpend]');
   if (unp) { S.pendingFiles.splice(Number(unp.dataset.unpend), 1); return renderPending(); }
   const ud = t.closest('[data-undep]');

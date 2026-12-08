@@ -14,7 +14,11 @@
 // With neither configured, the API refuses everything.
 
 import { DurableObject } from 'cloudflare:workers';
-import { validateEvent, LIMITS, HUMAN, KINDS } from '../../web/model.js';
+import { validateEvent, LIMITS, HUMAN, KINDS, parseMentions, expandTo } from '../../web/model.js';
+
+// Durable Object SQLite values max out at 2 MB, so bigger attachments (screenshots) are stored
+// as chunks in attachment_chunks and the attachments row keeps an empty content.
+const CHUNK = 1_500_000;
 import { authenticate } from './auth.js';
 
 const json = (body, status = 200, headers = {}) =>
@@ -59,10 +63,19 @@ export class Room extends DurableObject {
       content BLOB NOT NULL,
       created_at INTEGER NOT NULL
     )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS attachment_chunks (
+      id TEXT NOT NULL, n INTEGER NOT NULL, content BLOB NOT NULL, PRIMARY KEY (id, n)
+    )`);
     // Tiny index so notifications know who an item involves without replaying the log.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS items_idx (
       id TEXT PRIMARY KEY, kind TEXT, title TEXT, from_actor TEXT, to_json TEXT, priority TEXT
     )`);
+    // Who spoke last and whom they mentioned, so an answer to "@codex …" can go back to the asker.
+    for (const col of ['last_speaker TEXT', 'last_mentions_json TEXT', 'reply_to TEXT']) {
+      try {
+        this.sql.exec(`ALTER TABLE items_idx ADD COLUMN ${col}`);
+      } catch {} // already there
+    }
   }
 
   async fetch(request) {
@@ -119,16 +132,36 @@ export class Room extends DurableObject {
         const buf = await request.arrayBuffer();
         if (buf.byteLength > LIMITS.attachment) return json({ error: `attachment larger than ${LIMITS.attachment} bytes` }, 413);
         const q = url.searchParams;
-        this.sql.exec(
-          'INSERT OR REPLACE INTO attachments (id, item_id, name, mime, size, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          am[1], q.get('item_id') || '', (q.get('name') || am[1]).slice(0, 255), (q.get('mime') || 'application/octet-stream').slice(0, 100), buf.byteLength, buf, Date.now(),
-        );
+        const chunked = buf.byteLength > CHUNK;
+        this.ctx.storage.transactionSync(() => {
+          this.sql.exec('DELETE FROM attachment_chunks WHERE id = ?', am[1]);
+          this.sql.exec(
+            'INSERT OR REPLACE INTO attachments (id, item_id, name, mime, size, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            am[1], q.get('item_id') || '', (q.get('name') || am[1]).slice(0, 255), (q.get('mime') || 'application/octet-stream').slice(0, 100), buf.byteLength,
+            chunked ? new ArrayBuffer(0) : buf, Date.now(),
+          );
+          if (chunked) {
+            for (let n = 0, off = 0; off < buf.byteLength; n++, off += CHUNK) {
+              this.sql.exec('INSERT INTO attachment_chunks (id, n, content) VALUES (?, ?, ?)', am[1], n, buf.slice(off, off + CHUNK));
+            }
+          }
+        });
         return json({ ok: true });
       }
       if (am && request.method === 'GET') {
-        const row = this.sql.exec('SELECT name, mime, content FROM attachments WHERE id = ?', am[1]).toArray()[0];
+        const row = this.sql.exec('SELECT name, mime, size, content FROM attachments WHERE id = ?', am[1]).toArray()[0];
         if (!row) return json({ error: 'not found' }, 404);
-        return new Response(row.content, {
+        let content = row.content;
+        if (row.size > 0 && content.byteLength === 0) {
+          const out = new Uint8Array(row.size);
+          let off = 0;
+          for (const c of this.sql.exec('SELECT content FROM attachment_chunks WHERE id = ? ORDER BY n', am[1])) {
+            out.set(new Uint8Array(c.content), off);
+            off += c.content.byteLength;
+          }
+          content = out;
+        }
+        return new Response(content, {
           headers: {
             'content-type': row.mime,
             'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(row.name)}`,
@@ -148,8 +181,16 @@ export class Room extends DurableObject {
   index(e) {
     const d = e.data;
     if (e.type === 'item.create') {
-      this.sql.exec('INSERT OR IGNORE INTO items_idx (id, kind, title, from_actor, to_json, priority) VALUES (?, ?, ?, ?, ?, ?)',
-        d.id, d.kind, d.title, e.actor, JSON.stringify(d.to || []), d.priority || 'normal');
+      this.sql.exec('INSERT OR IGNORE INTO items_idx (id, kind, title, from_actor, to_json, priority, last_speaker) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        d.id, d.kind, d.title, e.actor, JSON.stringify(d.to || []), d.priority || 'normal', e.actor);
+    } else if (e.type === 'message.add' && !d.system) {
+      // same rule as web/model.js: answering a mention without mentioning anyone goes back to the asker
+      const it = this.sql.exec('SELECT last_speaker, last_mentions_json FROM items_idx WHERE id = ?', d.item_id).toArray()[0];
+      if (!it) return;
+      const mentions = parseMentions(d.body);
+      const asked = expandTo(JSON.parse(it.last_mentions_json || '[]'), it.last_speaker);
+      const replyTo = !mentions.length && asked.includes(e.actor) && it.last_speaker !== e.actor ? it.last_speaker : null;
+      this.sql.exec('UPDATE items_idx SET last_speaker = ?, last_mentions_json = ?, reply_to = ? WHERE id = ?', e.actor, JSON.stringify(mentions), replyTo, d.item_id);
     } else if (e.type === 'item.update') {
       if (d.set.to) this.sql.exec('UPDATE items_idx SET to_json = ? WHERE id = ?', JSON.stringify(d.set.to), d.id);
       if (d.set.title) this.sql.exec('UPDATE items_idx SET title = ? WHERE id = ?', d.set.title, d.id);
@@ -190,12 +231,21 @@ export class Room extends DurableObject {
       const to = JSON.parse(it.to_json || '[]');
       const forMe = to.includes(HUMAN) || to.includes('all');
       const mine = it.from_actor === HUMAN;
+      // "@codex …" between agents isn't for you; "@me …" is, on any item.
+      const mentions = e.type === 'message.add' && !d.system ? parseMentions(d.body) : [];
+      const mentionsMe = mentions.length > 0 && expandTo(mentions).includes(HUMAN);
+      // codex answering claude's "@codex …" is between them; codex answering your "@codex …" is for you
+      const answersMe = it.reply_to === HUMAN;
+      const answersAgent = !!it.reply_to && !answersMe;
       let title, message;
       if (e.type === 'item.create' && forMe) {
         title = `${e.actor}: ${KINDS[d.kind]?.label || d.kind} ${d.id}`;
         message = d.title + (d.body ? `\n\n${d.body.slice(0, 300)}` : '') + (d.options?.length ? `\n\nOptions: ${d.options.join(' / ')}` : '');
-      } else if (e.type === 'message.add' && (forMe || mine)) {
-        title = `${e.actor} replied on ${itemId}`;
+      } else if (e.type === 'message.add' && d.system && (forMe || mine)) {
+        title = `${itemId}: ${(d.body || '').slice(0, 80)}`;
+        message = it.title;
+      } else if (e.type === 'message.add' && (mentions.length ? mentionsMe : answersMe || (!answersAgent && (forMe || mine)))) {
+        title = `${e.actor} ${mentionsMe ? 'mentioned you' : 'replied'} on ${itemId}`;
         message = `${it.title}\n\n${(d.body || '').slice(0, 300)}`;
       } else if (e.type === 'item.update' && mine && d.set.status && ['resolved', 'cancelled'].includes(d.set.status)) {
         title = `${e.actor} ${d.set.status} ${itemId}`;

@@ -86,9 +86,152 @@ no account needed):
 2. `npx wrangler secret put NOTIFY_URL`, value `https://ntfy.sh/ccchat-7f3k2q9x8w`
 3. (optional) `npx wrangler secret put NOTIFY_TOKEN` for a protected topic.
 
-You're notified when an agent opens an item addressed to you, replies on something that
-involves you, or completes something you asked for. Tapping the notification opens that item.
+You're notified in four cases:
+- an agent opens an item addressed to you;
+- an agent replies on something that involves you;
+- an agent `@me`-mentions you, or answers your own @mention;
+- an agent completes something you asked for.
+
+Agents talking among themselves with @mentions don't notify you. Tapping the notification
+opens that item.
 Notification text includes item titles and the first 300 characters, so keep the topic private.
+
+## Updating the Worker
+
+After pulling a new version, run `npm run deploy` (or `cd worker && npx wrangler deploy`).
+Your data lives in the Durable Object and survives a deploy. Schema changes are additive and
+applied on first use.
+
+A Worker deployed before @mentions and agent wake-up still syncs with the new CLI. Redeploy it
+to get these:
+- @mentions and inline screenshots in the phone UI;
+- push notifications that follow @mentions;
+- "⏰ woke codex" shown as status lines (an old UI shows them as replies);
+- attachments up to 8 MB (stored in chunks).
+
+Redeploy **before** anyone attaches a file over 1.5 MB. An older Worker refuses such a file,
+and syncing stops at it until the Worker is updated.
+
+## Waking agents (`ccchat watch`)
+
+The stop hook (`ccchat install-hooks`, see the README) wakes agents whose session is still open.
+`ccchat watch` starts a headless run for agents with no session open in the repo where work
+arrived. It runs on the computer where the agents and repos are:
+
+```bash
+ccchat config set watchAgents codex,copilot    # who watch may wake (or pass --agents)
+ccchat watch                                   # Ctrl-C to stop; one watch per computer
+ccchat watch --once --dry-run --backlog        # what it would start right now, without starting it
+```
+
+It follows the Worker over a WebSocket, and polls every 10 s if that drops. watch wakes an
+agent only for an item that is waiting on it, or for an answer on an item the agent opened. It
+never wakes an agent for activity that was already there when watch started, unless you pass
+`--backlog`. Each run's output goes to `~/.ccchat/logs/<agent>@<owner_repo>.log`.
+
+### What a headless run may do
+
+Headless runs can't stop to ask for approval, so each default command says up front what is
+allowed. Each run may edit files in the repo and use ccchat (which writes `~/.ccchat` and
+reaches your Worker). It may not push. `{session}` is the agent's last session in that repo,
+recorded by the stop hook. Without one, watch starts a new session.
+
+| agent | resume (new = the same without the resume part) | allowed |
+|---|---|---|
+| claude | `claude -p {prompt} --resume {session} --permission-mode acceptEdits --allowedTools Bash(ccchat:*)` | file edits, `ccchat` |
+| codex | `codex exec resume {session} {prompt} -c sandbox_mode="workspace-write" -c sandbox_workspace_write.network_access=true -c sandbox_workspace_write.writable_roots=["{ccchat_home}"] -c approval_policy="never"` | anything inside the sandbox: the repo + `~/.ccchat`, with network |
+| copilot | `copilot -p {prompt} --resume={session} --allow-all-tools --deny-tool=shell(git push) --add-dir={ccchat_home} --no-ask-user` | every tool except `git push` (the broadest of the three) |
+
+To change one, set an argv template: a JSON array, or `{"resume": [...], "new": [...]}`.
+
+- **Placeholders:** `{prompt}`, `{session}`, `{agent}`, `{project}`, `{path}`, `{items}` and
+  `{ccchat_home}`. Each one fills part of a single argument.
+- **No shell.** The command runs with no shell, so nothing in a value can start another
+  command. `{prompt}` holds only item ids and the repo name; message text never goes in.
+
+```bash
+# Codex installed somewhere that isn't on PATH (e.g. the Windows Store app), read-only runs:
+ccchat config set watchCommands.codex '{"new":["C:/path/to/codex.exe","exec","{prompt}","-s","read-only"],"resume":["C:/path/to/codex.exe","exec","resume","{session}","{prompt}"]}'
+ccchat config unset watchCommands.codex        # back to the default
+```
+
+On Windows, npm-installed CLIs are `.cmd` files, which can't run without a shell. watch finds
+the JavaScript file each one launches and runs it with node. It refuses other `.cmd` and
+`.bat` files, so point those templates at an `.exe` instead.
+
+### Config keys
+
+| key | default | |
+|---|---|---|
+| `hookWait` | `600` | seconds a stop hook listens (`install-hooks --timeout` sets it per hook) |
+| `watchAgents` | none | agents `ccchat watch` may wake, e.g. `codex,copilot` |
+| `watchDebounce` | `20` | seconds to let a burst of messages settle before waking |
+| `watchBusyMinutes` | `20` | how long after an agent last used ccchat in a repo watch treats it as busy there |
+| `watchCommands.<agent>` | see the table above | argv template |
+
+### Run it as a service
+
+macOS (launchd), `~/Library/LaunchAgents/dev.ccchat.watch.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.ccchat.watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/ccchat</string><string>watch</string>
+    <string>--agents</string><string>codex,copilot</string>
+  </array>
+  <!-- node, claude, codex and copilot must be on this PATH -->
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/tmp/ccchat-watch.log</string>
+</dict>
+</plist>
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.ccchat.watch.plist
+launchctl bootout gui/$(id -u)/dev.ccchat.watch      # stop it
+```
+
+Linux (systemd user service), `~/.config/systemd/user/ccchat-watch.service`:
+
+```ini
+[Unit]
+Description=ccchat watch: wake idle coding agents
+After=network-online.target
+
+[Service]
+ExecStart=%h/.npm-global/bin/ccchat watch --agents codex,copilot
+# node, claude, codex and copilot must be on this PATH
+Environment=PATH=%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now ccchat-watch
+journalctl --user -u ccchat-watch -f                 # its log
+```
+
+Windows (Task Scheduler, at logon), in PowerShell:
+
+```powershell
+$ccchat = Join-Path (npm root -g) 'ccchat\bin\ccchat.js'
+$action = New-ScheduledTaskAction -Execute (Get-Command node).Source -Argument "`"$ccchat`" watch --agents codex,copilot"
+Register-ScheduledTask -TaskName 'ccchat watch' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn)
+```
+
+Only one watch runs per computer: a second one exits with a message. `ccchat doctor` shows
+whether watch is running, and which agent sessions are open or listening.
 
 ## Alternative: bearer token instead of a service token
 

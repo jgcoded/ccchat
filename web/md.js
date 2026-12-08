@@ -13,7 +13,8 @@ function inline(s) {
     .replace(/~~([^~]+)~~/g, '<del>$1</del>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
     .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>')
-    .replace(/(^|[\s(])([QDBTN]-[0-9A-HJKMNP-TV-Z]{5})\b/g, '$1<a href="#/item/$2" class="ref">$2</a>');
+    .replace(/(^|[\s(])([QDBTN]-[0-9A-HJKMNP-TV-Z]{5})\b/g, '$1<a href="#/item/$2" class="ref">$2</a>')
+    .replace(/(^|[\s(])@([a-z0-9][a-z0-9_-]{0,31})(?![\w@])/gi, '$1<span class="mention">@$2</span>');
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[i])}</code>`);
 }
 

@@ -53,6 +53,17 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 CREATE TABLE IF NOT EXISTS cursors (actor TEXT PRIMARY KEY, rowid INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+-- Local only, never synced: where each project lives on this machine, per agent.
+-- Written whenever an agent runs ccchat inside a git repo; read by \`ccchat watch\`.
+CREATE TABLE IF NOT EXISTS repos (
+  project TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  path TEXT NOT NULL,
+  session_id TEXT,
+  last_seen INTEGER NOT NULL,
+  dispatched INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (project, actor, path)
+);
 `;
 
 export class Store {
@@ -162,17 +173,47 @@ export class Store {
     this.db.prepare('UPDATE attachments SET pushed = 1 WHERE id = ?').run(id);
   }
 
-  // ---- read cursors (local only; per actor)
+  // ---- read cursors (local only; per actor, optionally per project)
+  //
+  // An agent often has sessions open in several repos at once. Reading the inbox in
+  // one repo must not mark another repo's activity as read, so each (actor, project)
+  // has its own cursor. The plain per-actor cursor still exists: `--all-projects`
+  // advances it, and it counts for every project.
 
-  getCursor(actor) {
-    const r = this.db.prepare('SELECT rowid FROM cursors WHERE actor = ?').get(actor);
-    return r ? Number(r.rowid) : 0;
+  getCursor(actor, project) {
+    const get = (k) => Number(this.db.prepare('SELECT rowid FROM cursors WHERE actor = ?').get(k)?.rowid ?? 0);
+    const all = get(actor);
+    return project && project !== '*' ? Math.max(all, get(cursorKey(actor, project))) : all;
   }
 
-  setCursor(actor, rowid) {
+  setCursor(actor, rowid, project) {
     this.db
       .prepare('INSERT INTO cursors (actor, rowid) VALUES (?, ?) ON CONFLICT(actor) DO UPDATE SET rowid = MAX(rowid, excluded.rowid)')
-      .run(actor, rowid);
+      .run(project && project !== '*' ? cursorKey(actor, project) : actor, rowid);
+  }
+
+  // ---- repos (local only): project -> path on this machine
+
+  touchRepo({ project, actor, path: p, sessionId = null, dispatched = false, ts = Date.now() }) {
+    this.db
+      .prepare(
+        'INSERT INTO repos (project, actor, path, session_id, last_seen, dispatched) VALUES (?, ?, ?, ?, ?, ?) ' +
+          'ON CONFLICT(project, actor, path) DO UPDATE SET last_seen = excluded.last_seen, ' +
+          'session_id = COALESCE(excluded.session_id, session_id), dispatched = excluded.dispatched',
+      )
+      .run(project, actor, p, sessionId, ts, dispatched ? 1 : 0);
+  }
+
+  /** Known checkouts of a project, newest first; this actor's own first. */
+  reposFor(project, actor) {
+    return this.db
+      .prepare('SELECT * FROM repos WHERE project = ? ORDER BY (actor = ?) DESC, last_seen DESC')
+      .all(project, actor || '')
+      .map((r) => ({ ...r, last_seen: Number(r.last_seen), dispatched: !!r.dispatched }));
+  }
+
+  allRepos() {
+    return this.db.prepare('SELECT * FROM repos ORDER BY last_seen DESC').all().map((r) => ({ ...r, last_seen: Number(r.last_seen), dispatched: !!r.dispatched }));
   }
 
   // ---- meta
@@ -188,6 +229,9 @@ export class Store {
       .run(key, String(value));
   }
 }
+
+// Actor names match /^[a-z0-9][a-z0-9_.-]*$/, so "|" can't collide with a plain actor key.
+const cursorKey = (actor, project) => `${actor}|${project}`;
 
 function rowToEvent(r) {
   return { id: r.id, ts: Number(r.ts), actor: r.actor, type: r.type, data: JSON.parse(r.data), _rowid: Number(r.rowid), seq: Number(r.rowid) };

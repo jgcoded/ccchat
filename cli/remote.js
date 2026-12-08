@@ -18,6 +18,11 @@ export const CONFIG_KEYS = {
   token: 'Optional bearer token matching the Worker secret API_TOKEN (for wrangler dev / no Access)',
   autoSync: 'true|false: sync automatically on every command (default true when remote is set)',
   project: 'Override the project name (default: git repo folder name)',
+  hookWait: 'Seconds the stop hook keeps an idle agent listening (default 600; reinstall hooks after changing)',
+  watchAgents: 'Agents `ccchat watch` may wake, e.g. codex,copilot (default: none)',
+  watchDebounce: 'Seconds of quiet before `ccchat watch` wakes an agent (default 20)',
+  watchBusyMinutes: 'Minutes an agent counts as busy in a repo after it last used ccchat there (default 20)',
+  'watchCommands.<agent>': 'JSON argv template for waking <agent>, e.g. ["codex","exec","{prompt}"] (or {"resume":[...],"new":[...]})',
 };
 
 const ENV = {
@@ -140,4 +145,76 @@ export async function fetchAttachment(store, cfg, id) {
 
 export async function remoteHealth(cfg) {
   return call(cfg, 'GET', '/api/me');
+}
+
+/**
+ * Listen to the Worker's WebSocket (/api/ws). It sends {type:"events", last_seq} whenever
+ * someone pushes events; `onEvents` should then call sync(). Reconnects with backoff and
+ * pings every 25s (like the web app) so proxies keep it open. `connected()` tells callers
+ * whether to fall back to fast polling.
+ */
+export function subscribe(cfg, onEvents, { onStatus, WebSocketImpl = globalThis.WebSocket } = {}) {
+  const none = { close() {}, connected: () => false };
+  if (!cfg.remote || typeof WebSocketImpl !== 'function') return none;
+  const url = cfg.remote.replace(/^http/i, 'ws') + '/api/ws';
+  let ws = null;
+  let open = false;
+  let closed = false;
+  let retry = 1000;
+  let retryTimer = null;
+  let pingTimer = null;
+  const schedule = () => {
+    if (closed) return;
+    retryTimer = setTimeout(connect, retry);
+    retry = Math.min(retry * 2, 60_000);
+  };
+  function connect() {
+    if (closed) return;
+    try {
+      ws = new WebSocketImpl(url, { headers: headers(cfg) });
+    } catch (err) {
+      onStatus?.('error', err);
+      return schedule();
+    }
+    ws.onopen = () => {
+      open = true;
+      retry = 1000;
+      onStatus?.('open');
+      pingTimer = setInterval(() => {
+        try {
+          ws.send('ping');
+        } catch {}
+      }, 25_000);
+    };
+    ws.onmessage = (m) => {
+      if (m.data === 'pong') return;
+      let msg;
+      try {
+        msg = JSON.parse(m.data);
+      } catch {
+        return;
+      }
+      if (msg?.type === 'events') onEvents(msg);
+    };
+    ws.onerror = () => {}; // a close event always follows
+    ws.onclose = () => {
+      const was = open;
+      open = false;
+      clearInterval(pingTimer);
+      if (was) onStatus?.('closed');
+      schedule();
+    };
+  }
+  connect();
+  return {
+    connected: () => open,
+    close() {
+      closed = true;
+      clearTimeout(retryTimer);
+      clearInterval(pingTimer);
+      try {
+        ws?.close();
+      } catch {}
+    },
+  };
 }

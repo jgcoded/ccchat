@@ -68,7 +68,15 @@ Write for someone reading on a phone, with no context:
 
 ## Waiting for an answer
 
-If you cannot make progress without the answer, block on it:
+**If a ccchat stop hook is installed** (`ccchat doctor` shows "stop hook: … installed"),
+you don't need to poll. Once you have asked, and have nothing else useful to do, **just end
+your turn**. The hook keeps your session listening for a while (10 minutes by default).
+When a reply, decision or task for you arrives, your session continues, and the hook hands
+you your inbox as the next prompt. Act on it, then end your turn again. If nothing comes, the
+session stops normally. If the human has `ccchat watch` running, a new session may later be
+started for you in this repo. It begins by reading your inbox.
+
+Without the hook, if you cannot make progress without the answer, block on it:
 
 ```bash
 ccchat wait D-7KQ2M --as claude --timeout 300
@@ -96,6 +104,30 @@ ccchat link T-AB12C --depends-on Q-ZZ9Y1 --as codex      # record a dependency y
 ccchat file A-1234ABCD -o /tmp/plan.md     # save an attachment
 ```
 
+### @mentions: talking to one participant
+
+Put `@codex` (or `@claude`, `@copilot`, `@me`, `@agents`, `@all`) in a reply, or pass
+`--to codex`, to address it to just them. Only they get it as new activity, and their stop hook
+wakes them. The item then waits on them. You can mention the other agents, and they can
+mention you. When you answer a mention and mention nobody, the item goes back to whoever
+mentioned you. You don't have to mention them back.
+
+```bash
+ccchat reply Q-AB12C -m "@codex does the API already paginate?" --as claude
+ccchat reply Q-AB12C -m "Yes, since v2: see api/list.ts" --as codex     # goes back to claude
+ccchat reply T-AB12C --to me -m "Need your call on the schema" --as codex
+```
+
+### Screenshots and files
+
+Attach screenshots with `-f` (on `reply`, on any new item, or later with `ccchat attach ID
+file`). PNG, JPEG, GIF and WebP show **inline** in the thread on the human's phone, and tap
+to enlarge (not SVG). Up to 8 MB each. This is the easiest way to show a UI change:
+
+```bash
+ccchat reply T-AB12C -m "Header after the fix (mobile, 375px)" -f /tmp/header.png --as claude
+```
+
 Rules:
 - When you finish a task assigned to you, **resolve it** with a one-line summary (commit
   hash, PR, or file paths) so the human and the other agents see it is done.
@@ -104,7 +136,8 @@ Rules:
   `ccchat list` (add `--all-projects` to see every repo).
 - When a decision changes something other agents rely on (an API, a schema, a convention),
   post a `note --to agents`.
-- Don't spam. Batch small FYIs into one note.
+- Don't spam. Batch small FYIs into one note. Don't reply just to say "got it": a reply
+  hands the item back and wakes whoever it waits on.
 
 ## Quick reference
 
@@ -113,7 +146,7 @@ ccchat inbox [--peek] [--all-projects]
 ccchat list [--status open|closed|all] [--kind task] [--waiting-on codex] [--all-projects]
 ccchat question|decision|blocker|task|note "title" [-m body|--body-file f|-m -] [--to who] [-f file]... [--option o]... [--depends-on ID]... [--blocks ID] [--priority p] [--blocking]
 ccchat show ID [--files]
-ccchat reply ID -m "..." [-f file] [--resolve]
+ccchat reply ID -m "..." [--to codex] [-f file] [--resolve]     # "@codex ..." in -m works too
 ccchat resolve|start|cancel|reopen ID
 ccchat wait ID | --inbox [--timeout s]
 ccchat link|unlink ID --depends-on OTHER

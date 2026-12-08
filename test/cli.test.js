@@ -38,9 +38,14 @@ before(async () => {
     server.on('exit', (c) => reject(new Error(`server exited ${c}`)));
   });
 });
-after(() => {
-  server?.kill();
-  fs.rmSync(tmp, { recursive: true, force: true });
+after(async () => {
+  // Wait for the server to exit: on Windows its open database blocks the cleanup otherwise.
+  if (server && server.exitCode === null) {
+    const exited = new Promise((r) => server.once('exit', r));
+    server.kill();
+    await exited;
+  }
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test('arg parsing and repo detection', () => {
