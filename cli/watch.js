@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { makeEvent, newMessageId, normalizeId } from '../web/model.js';
+import { makeEvent, newMessageId, normalizeId, pingInfo } from '../web/model.js';
 import { homeDir } from './store.js';
 import { sync, subscribe } from './remote.js';
 import { relevantEvents, maxRowidOf } from './activity.js';
@@ -83,12 +83,16 @@ export function buildArgv(template, vars) {
 /** Project names come from git remotes; keep them to plain characters inside the prompt. */
 const safe = (s) => String(s).replace(/[^\w./@:-]+/g, '_').slice(0, 120);
 
-export function wakePrompt(agent, project, itemIds) {
-  const ids = itemIds.map((i) => normalizeId(i).replace(/[^A-Z0-9-]/g, '')).filter(Boolean).slice(0, 10);
+const cleanIds = (list) => list.map((i) => normalizeId(i).replace(/[^A-Z0-9-]/g, '')).filter(Boolean).slice(0, 10);
+
+export function wakePrompt(agent, project, itemIds, pingIds = []) {
+  const ids = cleanIds(itemIds);
+  const pings = cleanIds(pingIds);
   return (
     `ccchat watch: there is new ccchat activity for you (${agent}) in ${safe(project)}` +
     (ids.length ? ` on ${ids.join(', ')}` : '') +
     `, and no ${agent} session was open in this repo, so this run was started to handle it. ` +
+    (pings.length ? `${pings.join(', ')} ${pings.length > 1 ? 'are check-ins' : 'is a check-in'} (a ping): answer it first with where your work stands. ` : '') +
     `Run \`ccchat inbox --as ${agent}\`, act on what it shows (reply, resolve, or do the work; ask the human through ccchat if you need a decision), then end your turn.`
   );
 }
@@ -210,7 +214,13 @@ export class Watcher {
   consider(agent, project, activity, relevant, max) {
     const key = `${agent}|${project}`;
     const busy = busyReason(this.store, agent, project, { now: this.now(), busyMs: this.busyMs });
-    if (busy) return this.once(key + busy, { agent, project, action: 'skip', why: busy });
+    if (busy) {
+      // Someone pinged it and is waiting: say why nothing was started (a listening hook needs no note).
+      if (!this.dryRun && !/ session is listening /.test(busy)) {
+        this.pingNote(agent, relevant, `⏳ ccchat watch didn't start ${agent}: ${busy}. ${agent} gets this when that turn ends. If it stays quiet for ${Math.round(this.busyMs / 60000)} min, watch starts it then.`);
+      }
+      return this.once(key + busy, { agent, project, action: 'skip', why: busy });
+    }
     const lockFile = dispatchLockFile(agent, project);
     const held = readLock(lockFile);
     if (this.children.has(key) || (held && pidAlive(held.pid))) return this.once(key + 'running', { agent, project, action: 'skip', why: 'a run started by watch is still going' });
@@ -220,10 +230,11 @@ export class Watcher {
     }
     const session = this.store.reposFor(project, agent).find((r) => r.actor === agent && r.path === repo.path && r.session_id)?.session_id || null;
     const itemIds = relevant.map((a) => a.item.id);
+    const pingIds = relevant.filter((a) => a.item.is_ping).map((a) => a.item.id);
     let argv;
     let mode;
     try {
-      const vars = { prompt: wakePrompt(agent, project, itemIds), session, agent, project, path: repo.path, items: itemIds.join(','), ccchat_home: homeDir().replace(/\\/g, '/') };
+      const vars = { prompt: wakePrompt(agent, project, itemIds, pingIds), session, agent, project, path: repo.path, items: itemIds.join(','), ccchat_home: homeDir().replace(/\\/g, '/') };
       ({ argv, mode } = buildArgv(templateFor(agent, this.cfg), vars));
       argv = resolveCommand(argv);
     } catch (err) {
@@ -307,10 +318,22 @@ export class Watcher {
     this.syncSoon = true;
   }
 
+  /** Once per ask, on each ping among `relevant`: why the pinged agent wasn't started. */
+  pingNote(agent, relevant, body) {
+    const fresh = relevant.filter((a) => {
+      if (!a.item.is_ping) return false;
+      const asked = pingInfo(a.item).askedAt;
+      if (Number(this.store.getMeta(`pingnote:${a.item.id}`, 0)) >= asked) return false;
+      this.store.setMeta(`pingnote:${a.item.id}`, asked);
+      return true;
+    });
+    if (fresh.length) this.note(agent, fresh, body, { quiet: true });
+  }
+
   /** A bookkeeping line on each item, so the human sees on the phone that the agent was woken. */
-  note(agent, relevant, body) {
+  note(agent, relevant, body, extra = {}) {
     const ts = Date.now();
-    const events = relevant.slice(0, 5).map((a, i) => makeEvent(agent, 'message.add', { id: newMessageId(), item_id: a.item.id, body, system: true }, ts + i));
+    const events = relevant.slice(0, 5).map((a, i) => makeEvent(agent, 'message.add', { id: newMessageId(), item_id: a.item.id, body, system: true, ...extra }, ts + i));
     try {
       this.store.insertEvents(events);
     } catch (err) {

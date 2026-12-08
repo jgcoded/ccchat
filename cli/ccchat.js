@@ -9,7 +9,7 @@ import {
   KINDS, PRIORITIES, STATUSES, CLOSED, HUMAN, AGENTS, LIMITS,
   newItemId, newMessageId, newAttachmentId, normalizeId, makeEvent,
   filterItems, byImpact, age, statusLabel, parseMentions, agentNames, agentStatus, AGENT_STATE_LABELS,
-  ownersOf, plansOf, planStatus, planTags,
+  ownersOf, plansOf, planStatus, planTags, pingEvents, pingInfo, pingProject, pingHint,
 } from '../web/model.js';
 import { planEvents, PlanError, PLAN_TEMPLATE } from './plan.js';
 import { Store, homeDir } from './store.js';
@@ -644,7 +644,7 @@ function describeEvent(e, state) {
  * Build the inbox for `actor` in `project` ('*' = every repo): new activity since the read
  * cursor plus everything waiting on them. Advances the cursor unless advance is false.
  */
-function inboxReport(ctx, actor, project, { advance = true } = {}) {
+function inboxReport(ctx, actor, project, { advance = true, via = 'ccchat inbox' } = {}) {
   const upTo = ctx.store.maxRowid();
   const state = ctx.store.state();
   const cursor = ctx.store.getCursor(actor, project);
@@ -654,16 +654,21 @@ function inboxReport(ctx, actor, project, { advance = true } = {}) {
   // The plan section already lists its goal and the items nobody has been handed yet.
   const inPlan = (i) => led.some((p) => p.id === i.id || (p.id === i.plan && !i.to.length));
   const waiting = filterItems(state, { project, waitingOn: actor }).filter((i) => !inPlan(i)).sort(byImpact);
+  const pinged = waiting.filter((i) => i.is_ping && pingInfo(i).agent === actor).sort((a, b) => pingInfo(b).askedAt - pingInfo(a).askedAt);
   const activity = relevantEvents(ctx.store, state, actor, cursor, { project, upTo });
   if (advance) ctx.store.setCursor(actor, upTo, project);
+  // The pinger wants to know it got through: a receipt on each ping this shows for the first time.
+  const receipts = advance && actor !== HUMAN ? pingReceipts(ctx, actor, pinged, via) : 0;
   const json = {
     actor, project,
     waiting_on_you: waiting.map(itemJson),
+    pings: pinged.map((i) => ({ id: i.id, from: i.from, project: i.project, asked_at: pingInfo(i).askedAt, ask: pingInfo(i).ask })),
     new_activity: activity.map(({ item, events }) => ({ item: itemJson(item), events: events.map(({ _rowid, ...e }) => e) })),
     plans: plans.map((p) => p.json),
   };
   const out = [];
   out.push(bold(`Inbox for ${actor}`) + dim(` · project ${project === '*' ? 'all' : project}`));
+  if (pinged.length) out.push('\n' + pingSection(pinged, actor));
   if (activity.length) {
     out.push('\n' + bold(`New since last check (${activity.reduce((n, a) => n + a.events.length, 0)})`));
     for (const { item, events } of activity) {
@@ -671,8 +676,9 @@ function inboxReport(ctx, actor, project, { advance = true } = {}) {
       for (const e of events) out.push(indent(describeEvent(e, state), '  '));
     }
   }
-  out.push('\n' + bold(`Waiting on you (${waiting.length})`));
-  out.push(waiting.length ? waiting.map((i) => line(i, state)).join('\n') : dim('  nothing'));
+  const rest = waiting.filter((i) => !pinged.includes(i));
+  out.push('\n' + bold(`Waiting on you (${rest.length})`));
+  out.push(rest.length ? rest.map((i) => line(i, state)).join('\n') : dim('  nothing'));
   if (project !== '*') {
     const elsewhere = filterItems(state, { waitingOn: actor }).filter((i) => i.project !== project);
     if (elsewhere.length) {
@@ -687,7 +693,44 @@ function inboxReport(ctx, actor, project, { advance = true } = {}) {
   }
   if (!activity.length && !waiting.length && !plans.length) out.push(dim('\nAll clear.'));
   else out.push(dim(`\nOpen any item with: ccchat show <id>${actor !== HUMAN ? ' --as ' + actor : ''}`));
-  return { json, text: out.join('\n'), activity, waiting };
+  return { json, text: out.join('\n'), activity, waiting, receipts };
+}
+
+/** The top of an agent's inbox when someone pinged it: what they want and how to answer. */
+function pingSection(pinged, actor) {
+  const as = ` --as ${actor}`;
+  const out = [yellow(bold(`Pinged (${pinged.length})`)) + dim(' · someone wants to know where you are; answer this first')];
+  for (const i of pinged) {
+    const p = pingInfo(i);
+    const ask = (p.ask || '').trim();
+    out.push(`  ${bold(i.id)} ${p.from === HUMAN ? 'the human' : p.from} pinged you ${age(p.askedAt)} ago${ask ? ':' : ''}`);
+    if (ask) out.push(indent(ask.length > 600 ? ask.slice(0, 600) + '…' : ask, '      '));
+  }
+  const id = pinged[0].id;
+  out.push(
+    `  Answer in a few lines: what you are doing, what you finished, what is in your way.`,
+    `    ccchat answer ${id} -m "..."${as}`,
+    `  Waiting on a decision or an answer from the human? Don't just say so here: ask it as its own item, so it can be answered from the phone:`,
+    `    ccchat decision "..." --option "A" --option "B" --blocking${as}    (or: ccchat question "..."${as})`,
+    `  Then carry on with your work.`,
+  );
+  return out.join('\n');
+}
+
+/** "👀 codex saw this": once per ask, when a ping is first shown to its agent. Returns how many. */
+function pingReceipts(ctx, actor, pinged, via) {
+  const ts = Date.now();
+  const events = pinged
+    .filter((i) => !pingInfo(i).seenAt)
+    .map((i, n) => makeEvent(actor, 'message.add', { id: newMessageId(), item_id: i.id, body: `👀 ${actor} has seen this (${via})`, system: true, seen: true, quiet: true }, ts + n));
+  if (!events.length) return 0;
+  try {
+    ctx.store.insertEvents(events);
+  } catch {
+    return 0;
+  }
+  ctx.store._state = null;
+  return events.length;
 }
 
 commands.inbox = async (ctx) => {
@@ -696,6 +739,7 @@ commands.inbox = async (ctx) => {
   const project = ctx.flags['all-projects'] ? '*' : ctx.project;
   const r = inboxReport(ctx, actor, project, { advance: !ctx.flags.peek });
   print(ctx, r.json, r.text);
+  if (r.receipts) await maybeSync(ctx);
 };
 
 // ------------------------------------------------------------------ plans
@@ -847,6 +891,7 @@ function agentJson(a) {
     next: a.next.map(itemRef),
     asked: a.asked.map(itemRef),
     needs_you: a.needsYou.map(itemRef),
+    pings: a.pings.map((p) => ({ id: p.item.id, from: p.from, project: p.item.project, asked_at: p.askedAt, seen_at: p.seenAt, answered_at: p.answeredAt })),
     recent: a.recent.map((r) => ({ ts: r.ts, what: r.what, item: r.item.id, title: r.item.title })),
   };
 }
@@ -873,6 +918,10 @@ export function agentsReport(state, project = '*', now = Date.now()) {
       items.slice(0, max).forEach((i, n) => out.push(`         ${dim((n ? '' : label).padEnd(10))}${bold(i.id)} ${i.title}${all ? dim(' · ' + i.project) : ''}`));
       if (items.length > max) out.push(dim(`                   +${items.length - max} more`));
     };
+    for (const p of a.pings.slice(0, 2)) {
+      const how = p.answeredAt ? green(`answered ${age(p.answeredAt, now)} ago`) : p.seenAt ? `seen ${age(p.seenAt, now)} ago` : yellow('not seen yet');
+      out.push(`         ${dim('pinged'.padEnd(10))}${bold(p.item.id)} by ${p.from} ${age(p.askedAt, now)} ago · ${how}${all ? dim(' · ' + p.item.project) : ''}`);
+    }
     sub('doing', a.doing);
     sub('next', a.next);
     sub('asked', a.asked);
@@ -902,6 +951,44 @@ commands.status = async (ctx, ...words) => {
   const ev = statusEvent(ctx, actor, { state, text, item_id: item?.id, via: 'cli' });
   await commit(ctx, [ev]);
   print(ctx, { ok: true, status: ev.data }, `${bold(actor)} ${stateColor(state, `${STATE_MARK[state]} ${AGENT_STATE_LABELS[state]}`)} in ${ctx.project}${text ? ' · ' + text : ''}${item ? ` · ${bold(item.id)} ${item.title}` : ''}`);
+};
+
+// ------------------------------------------------------------------ pings
+
+/**
+ * `ccchat ping codex [message]`: "what's the latest?" It goes where codex is (the repo of its
+ * liveliest status line, else where it last worked; --here or --project to choose) and reaches it
+ * like any question for it: stop hook, ccchat watch, or its next inbox.
+ */
+commands.ping = async (ctx, ...args) => {
+  const actor = requireActor(ctx);
+  await maybeSync(ctx);
+  const state = ctx.store.state();
+  const known = agentNames(state);
+  const words = [...args];
+  const names = list([words.shift() || '']);
+  while (words.length && known.includes(String(words[0]).toLowerCase())) names.push(String(words.shift()).toLowerCase());
+  if (!names.length) throw new UsageError('usage: ccchat ping <agent>[,<agent>]|all ["message"] [-m message] [--here | --project P]');
+  const agents = [...new Set(names.flatMap((n) => (n === 'all' || n === 'agents' ? known.filter((a) => state.lastSeen.has(a)) : [n])))].filter((a) => a !== actor);
+  for (const a of agents) if (!known.includes(a)) throw new UsageError(`nobody called "${a}" has used ccchat yet (agents: ${known.join(', ')})`);
+  if (!agents.length) throw new UsageError(names.includes('all') || names.includes('agents') ? 'no other agent has used ccchat yet' : "you can't ping yourself");
+  const message = (readBody(ctx.flags) || words.join(' ')).trim();
+  if (message.length > LIMITS.body) throw new UsageError('message too long');
+  const preferred = ctx.flags.here || ctx.flags.project ? ctx.project : null;
+  const now = Date.now();
+  const pings = agents.map((agent, n) => {
+    const project = pingProject(state, agent, { preferred, fallback: ctx.project, now });
+    const same = project === ctx.project;
+    const r = pingEvents(state, { from: actor, agent, project, message, branch: same ? ctx.repo.branch : '', worktree: same ? ctx.repo.worktree : '', now: now + n });
+    return { agent, project, ...r, hint: pingHint(state, agent, project, now) };
+  });
+  await commit(ctx, pings.flatMap((p) => p.events));
+  const lines = [];
+  for (const p of pings) {
+    lines.push(`${green(p.again ? 'pinged again' : 'pinged')} ${bold(p.agent)} in ${p.project}: ${bold(p.id)}`, dim('  ' + p.hint));
+  }
+  lines.push(dim(pings.length === 1 ? `To wait for the answer: ccchat wait ${pings[0].id}${actor !== HUMAN ? ' --as ' + actor : ''}` : `Answers land on each item; see them with: ccchat show <id>`));
+  print(ctx, { ok: true, pings: pings.map(({ agent, project, id, again, hint }) => ({ agent, project, id, again, hint })) }, lines.join('\n'));
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
@@ -1120,7 +1207,7 @@ commands.hook = async (ctx, sub) => {
       syncInBackground(ctx);
       return hookLog(`nothing new for ${agent} in ${repo.project} after ${waitS}s; letting it stop`);
     }
-    const report = inboxReport(ctx, agent, repo.project, { advance: true });
+    const report = inboxReport(ctx, agent, repo.project, { advance: true, via: 'its stop hook woke it' });
     // The agent is about to work on it: keep the session marked open for `ccchat watch`.
     writePresence(file, { ...base, state: 'working', blocks: streak + 1 });
     waitingFile = null;
@@ -1405,6 +1492,10 @@ PLANS      ccchat plan apply plan.json [--plan ID] [--dry-run]
                                              cancelled or reopened, and sees the plan in every inbox
 
 STATUS     ccchat agents [--here]            each agent: working / listening / idle, what it is on, its tasks
+           ccchat ping codex|all ["message"] [--here | --project P]
+                                             "what's the latest?": a check-in the agent gets like any question
+                                             for it (stop hook, watch, inbox). It answers first; you see when
+                                             it was seen and its answer
            ccchat status "text" [--item ID] [--idle]
                                              set your own line (agents; 500 chars; wakes nobody).
                                              "ccchat start ID" sets it too. No text: same as agents

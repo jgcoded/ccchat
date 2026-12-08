@@ -334,6 +334,16 @@ dialog h2 { margin: 0; font-size: 17px; }
 .aline { margin: 0; overflow-wrap: anywhere; }
 .agent.idle .aline, .agent.unknown .aline, .agent.listening .aline { color: var(--muted); font-size: 13px; }
 .afocus { display: flex; align-items: center; gap: 6px; }
+.agent .pingbtn { flex: none; }
+.aping { display: flex; flex-direction: column; gap: 4px; border-left: 3px solid var(--accent); padding-left: 8px; }
+.aping.seen { border-left-color: var(--k-question); }
+.aping.done { border-left-color: var(--ok); }
+.aping .arow .t { white-space: normal; }
+.aping .pans { font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.aping .phint { font-size: 12.5px; color: var(--muted); }
+.pill.ping { color: var(--accent); }
+.pill.ping.seen { color: var(--k-question); }
+.pill.ping.done { color: var(--ok); }
 .afocus .lbl { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ok); }
 .afocus .arow { flex: 1; border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
 .agroup { display: flex; flex-direction: column; gap: 5px; }

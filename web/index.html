@@ -102,6 +102,19 @@
     </form>
   </dialog>
 
+  <dialog id="pingDlg">
+    <form method="dialog" id="pingForm">
+      <h2 id="pingTitle">Ping</h2>
+      <p class="muted" id="pingHint" style="margin:0"></p>
+      <label class="field">Message (optional)<textarea name="msg" rows="3" maxlength="2000" placeholder="What's the latest? What happened?"></textarea></label>
+      <p class="muted" style="margin:0;font-size:12.5px">It asks the agent to say what it is doing, what it finished and what is in its way, and to post anything it needs from you as its own decision or question.</p>
+      <div class="dlg-actions">
+        <button class="btn" value="cancel" formnovalidate type="submit">Cancel</button>
+        <button class="btn primary" value="ok" type="submit">📣 Ping</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="tokenDlg">
     <form method="dialog" id="tokenForm">
       <h2>Sign in</h2>

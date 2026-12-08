@@ -1,7 +1,7 @@
 import {
   KINDS, HUMAN, AGENTS, CLOSED, PRIORITIES, buildState, makeEvent, newItemId, newMessageId, newAttachmentId,
   byImpact, age, statusLabel, expandTo, parseMentions, agentNames, agentStatus, AGENT_STATE_LABELS,
-  ownersOf, plansOf, planStatus,
+  ownersOf, plansOf, planStatus, pingEvents, pingInfo, pingsFor, pingProject, pingHint,
 } from './model.js';
 import { markdown, esc } from './md.js';
 import { Graph } from './graph.js';
@@ -256,6 +256,7 @@ function card(i) {
   if (i.unblocks && !i.closed) pills.push(`<span class="pill impact" title="open items waiting on this">unblocks ${i.unblocks}</span>`);
   if (i.is_blocked && !i.is_plan) pills.push(`<span class="pill warn">blocked by ${i.blocked_by.map(esc).join(', ')}</span>`);
   pills.push(planPill(i));
+  if (i.is_ping) pills.push(pingPill(i));
   if (i.messages.length) pills.push(`<span class="pill">${i.messages.length} 💬</span>`);
   if (i.attachments.length) pills.push(`<span class="pill">${i.attachments.length} 📎</span>`);
   if (S.project === '*') pills.push(`<span class="pill proj">${esc(i.project)}</span>`);
@@ -618,6 +619,13 @@ function setPlan(id) {
 }
 
 /** A plan's goal: "plan 3/8"; an item in one: the plan's name. In the thread head (`link`), a link to it. */
+/** "ping · seen" on a ping's card: how far it got. */
+function pingPill(i) {
+  const p = pingInfo(i);
+  const where = p.answeredAt ? 'answered' : p.seenAt ? 'seen' : 'not seen yet';
+  return `<span class="pill ping ${p.answeredAt ? 'done' : p.seenAt ? 'seen' : ''}" title="A check-in for ${esc(p.agent || '')}">📣 ${where}</span>`;
+}
+
 function planPill(i, link = false) {
   if (i.is_plan) {
     const s = planStatus(S.st, i.id);
@@ -753,8 +761,9 @@ function agentCard(a) {
   const recent = a.recent.map((r) => `<button class="arow recent" data-open="${r.item.id}" type="button"><span class="what">${esc(r.what)}</span><span class="id">${r.item.id}</span><span class="t">${esc(r.item.title)}</span><span class="age">${age(r.ts)}</span></button>`).join('');
   const line = agentLine(a);
   return `<article class="agent ${a.state}${a.needsYou.length ? ' needs' : ''}">
-    <header>${av(a.actor, true)}<div class="who"><b>${esc(a.actor)}</b>${stateBadge(a)}${a.since ? `<span class="muted">${age(a.since)}</span>` : ''}${a.stale ? `<span class="pill warn" title="No news from it since">quiet ${age(Math.max(a.since, a.lastSeen))}</span>` : ''}</div>${S.project === '*' && a.project ? `<span class="pill proj">${esc(a.project)}</span>` : ''}</header>
+    <header>${av(a.actor, true)}<div class="who"><b>${esc(a.actor)}</b>${stateBadge(a)}${a.since ? `<span class="muted">${age(a.since)}</span>` : ''}${a.stale ? `<span class="pill warn" title="No news from it since">quiet ${age(Math.max(a.since, a.lastSeen))}</span>` : ''}</div>${S.project === '*' && a.project ? `<span class="pill proj">${esc(a.project)}</span>` : ''}<button class="btn small pingbtn" data-ping="${esc(a.actor)}" type="button" title="Ask ${esc(a.actor)} what's going on">📣 Ping</button></header>
     ${line ? `<p class="aline">${line}</p>` : ''}
+    ${pingBlock(a)}
     ${focus ? `<div class="afocus"><span class="lbl">On</span>${agentRow(focus, a.project)}</div>` : ''}
     ${group('Needs you', a.needsYou, 'you')}
     ${a.leads.length ? `<div class="agroup"><h4>Runs<span class="count">${a.leads.length}</span></h4>${a.leads.map((p) => agentRow(p, a.project, planPill(p))).join('')}</div>` : ''}
@@ -764,6 +773,47 @@ function agentCard(a) {
     ${others ? `<div class="agroup"><h4>Other repos</h4>${others}</div>` : ''}
     ${recent ? `<details class="agroup"${a.doing.length || a.next.length ? '' : ' open'}><summary><h4>Recent</h4></summary>${recent}</details>` : ''}
   </article>`;
+}
+
+/** The latest ping to this agent (open, or answered in the last day): asked, seen, answered. */
+function pingBlock(a) {
+  const now = Date.now();
+  const p = pingsFor(S.st, a.actor, { project: S.project, all: true }).find((x) => !x.closed || now - x.askedAt < 24 * 3600_000);
+  if (!p) return '';
+  const who = p.from === HUMAN ? 'You' : esc(p.from);
+  const steps = [`${who} pinged ${age(p.askedAt, now)} ago`];
+  if (p.seenAt) steps.push(`seen ${age(p.seenAt, now)} ago`);
+  if (p.answeredAt) steps.push(`answered ${age(p.answeredAt, now)} ago`);
+  const state = p.answeredAt ? 'done' : p.seenAt ? 'seen' : 'waiting';
+  const answer = p.answer && p.answer !== KINDS.question.done ? p.answer : '';
+  const body = p.answeredAt
+    ? (answer ? `<div class="pans">${esc(answer.length > 280 ? answer.slice(0, 279) + '…' : answer)}</div>` : '')
+    : p.seenAt
+      ? `<div class="phint">It has seen it; the answer is on its way.</div>`
+      : `<div class="phint">${esc(pingHint(S.st, a.actor, p.item.project, now))}</div>`;
+  return `<div class="aping ${state}"><button class="arow" data-open="${p.item.id}" type="button"><span class="what">📣</span><span class="t">${steps.join(' · ')}</span><span class="id">${p.item.id}</span></button>${body}</div>`;
+}
+
+/** Ask an agent what's going on, from its card. */
+function openPing(agent) {
+  const project = pingProject(S.st, agent, { preferred: S.project, fallback: [...S.st.items.values()].sort((x, y) => y.last_activity - x.last_activity)[0]?.project || 'default' });
+  const open = pingsFor(S.st, agent, { project }).find((p) => p.from === HUMAN);
+  const dlg = $('#pingDlg');
+  const f = $('#pingForm');
+  f.reset();
+  $('#pingTitle').textContent = `Ping ${agent}${open ? ' again' : ''}`;
+  $('#pingHint').textContent = `In ${project}. ${pingHint(S.st, agent, project)}`;
+  dlg.showModal();
+  f.onsubmit = async (e) => {
+    if (e.submitter?.value !== 'ok') return;
+    e.preventDefault();
+    const r = pingEvents(S.st, { from: HUMAN, agent, project, message: f.msg.value });
+    try {
+      await post(r.events);
+      dlg.close();
+      toast(`Pinged ${agent}`);
+    } catch {}
+  };
 }
 
 function renderAgents() {
@@ -988,6 +1038,8 @@ document.addEventListener('click', async (e) => {
   if (who) { S.boardWho = who.dataset.who; return render(); }
   if (t.closest('[data-allkinds]')) { S.boardAllKinds = !S.boardAllKinds; localStorage.setItem('boardAllKinds', S.boardAllKinds ? '1' : '0'); return render(); }
   if (t.closest('[data-newtask]')) return openNew('task');
+  const pg2 = t.closest('[data-ping]');
+  if (pg2) return openPing(pg2.dataset.ping);
   const q = t.closest('[data-quick]');
   if (q) {
     const it = S.st.items.get(q.dataset.id);

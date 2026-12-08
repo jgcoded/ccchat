@@ -28,6 +28,18 @@ ccchat inbox --as codex
 This shows new replies, decisions the human made, and items waiting on you. Act on them
 first. When the human has decided something, follow the decision.
 
+**Pinged?** If your inbox opens with **Pinged**, the human (or the agent running the plan) has
+lost track of you and wants to know where things stand. Answer that first, in a few lines:
+what you are doing, what you finished, and what is in your way.
+
+```bash
+ccchat answer Q-AB12C -m "Halfway through the migration; tests pass; waiting on DB creds (D-7KQ2M)" --as codex
+```
+
+If you are stuck on something only the human can settle, don't just say so in the answer. Ask
+it as its own decision or question (`--blocking` if you can't go on without it), so they can
+answer it from the phone. Then carry on with your work.
+
 ## Say what you're working on
 
 The human watches an **Agents** view on their phone: who is working, listening or idle, on
@@ -194,6 +206,7 @@ ccchat reply ID -m "..." [--to codex] [-f file] [--resolve]     # "@codex ..." i
 ccchat resolve|start|cancel|reopen ID
 ccchat wait ID | --inbox [--timeout s]
 ccchat status "doing X" [--item ID] [--idle]     ccchat agents [--here]
+ccchat ping codex ["message"] [--here]           a check-in: "what's the latest?" (answer yours with: ccchat answer ID -m "...")
 ccchat plan apply plan.json [--dry-run] | plan show [ID] | plan list | plan template
 ccchat assign ID codex [-m "note"]               ccchat task "..." --plan ID
 ccchat link|unlink ID --depends-on OTHER

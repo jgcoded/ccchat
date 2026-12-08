@@ -73,6 +73,17 @@ const tagValue = (tags, prefix) => {
 export const planTags = (rootId, key) => [`plan:${rootId}`, ...(key ? [`key:${key}`] : [])];
 export const withoutPlanTags = (tags) => (tags || []).filter((t) => !/^(plan:|key:)/.test(t));
 
+// ---------------------------------------------------------------- pings
+//
+// "Hey codex, what's the latest?" A ping is a question tagged "ping", to one agent. Being a
+// question waiting on the agent, it reaches it the way any news does: its stop hook (if it is
+// listening), `ccchat watch` (if nothing is open), or its next `ccchat inbox`. When the agent
+// sees it, ccchat posts a "seen" receipt; its reply or answer closes the loop. One open ping per
+// sender, agent and repo: pinging again adds to it.
+
+export const PING_TAG = 'ping';
+export const PING_TEXT = "What's the latest?";
+
 // ---------------------------------------------------------------- ids
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -138,6 +149,8 @@ export function validateEvent(e) {
       if (!isStr(d.id, 32) || !isStr(d.item_id, 32)) return 'message id and item_id required';
       if (!isStr(d.body ?? '', LIMITS.body)) return 'message too long';
       if (d.system != null && typeof d.system !== 'boolean') return 'system must be true or false';
+      if (d.seen != null && typeof d.seen !== 'boolean') return 'seen must be true or false';
+      if (d.quiet != null && typeof d.quiet !== 'boolean') return 'quiet must be true or false';
       return null;
     case 'edge.add':
     case 'edge.remove':
@@ -269,6 +282,7 @@ function applyEvent(s, e) {
         attachments: d.attachments || [],
         mentions: system ? [] : parseMentions(d.body, s.actors),
         system,
+        seen: system && d.seen === true, // a receipt: the author was shown this item
         ts: e.ts,
         seq: e._rowid ?? e.seq ?? null,
       };
@@ -341,6 +355,8 @@ function computeWaitingOn(item, actors, blocked) {
   if (item.kind === 'note') return [];
   const to = expandTo(item.to, null, actors);
   const last = item.last_speaker;
+  // A ping the agent has answered is for your information: nobody's turn until you ping again.
+  if (item.tags.includes(PING_TAG) && last !== item.from && !item.last_mentions.length) return [];
   // "@codex what do you think?" hands the ball to codex, and codex's answer hands it back
   // (a task also stays with its assignees).
   const mentioned = expandTo(item.last_mentions, last, actors);
@@ -384,6 +400,7 @@ function derive(s) {
     item.closed = CLOSED.has(item.status);
     item.waiting_on = computeWaitingOn(item, actors, item.is_blocked);
     item.is_plan = item.tags.includes(PLAN_TAG);
+    item.is_ping = item.tags.includes(PING_TAG);
     item.plan_key = tagValue(item.tags, 'key:');
     // a task nobody has started and nothing holds up: the next thing someone can pick up
     item.ready = item.kind === 'task' && !item.is_plan && item.status === 'open' && !item.is_blocked;
@@ -519,6 +536,7 @@ function liveSession(p, now) {
  *   next              open tasks it owns that nobody has started, ready ones first
  *   asked             open questions/decisions/blockers waiting on it
  *   needsYou          open items it opened or last spoke on that wait on the human
+ *   pings             open pings to it, latest ask first (see pingInfo)
  *   recent            its latest actions: opened, replied on, answered/decided/finished…
  */
 export function agentStatus(state, actor, { project = '*', now = Date.now(), recentLimit = 5 } = {}) {
@@ -534,7 +552,8 @@ export function agentStatus(state, actor, { project = '*', now = Date.now(), rec
   // (a plan's goal is under `leads`, not here; what can start now comes first)
   const next = open.filter((i) => i.kind === 'task' && !i.is_plan && i.status !== 'in_progress' && owns(i))
     .sort((a, b) => a.is_blocked - b.is_blocked || byImpact(a, b));
-  const asked = open.filter((i) => i.kind !== 'task' && i.status !== 'in_progress' && i.waiting_on.includes(actor)).sort(byImpact);
+  // (pings to it are under `pings`, with how far each got)
+  const asked = open.filter((i) => i.kind !== 'task' && !i.is_ping && i.status !== 'in_progress' && i.waiting_on.includes(actor)).sort(byImpact);
   const needsYou = open.filter((i) => i.waiting_on.includes(HUMAN) && (i.from === actor || i.last_speaker === actor)).sort(byImpact);
   const recent = [];
   for (const i of items) {
@@ -563,8 +582,103 @@ export function agentStatus(state, actor, { project = '*', now = Date.now(), rec
     asked,
     needsYou,
     recent,
+    pings: pingsFor(state, actor, { project }),
     leads: plansOf(state, { project, owner: actor }),
   };
+}
+
+/**
+ * Where a ping to `agent` should go: `preferred` when given, else the repo of its liveliest
+ * status line (where a session of it is), else where it last touched an item, else `fallback`.
+ */
+export function pingProject(state, agent, { preferred = null, fallback = 'default', now = Date.now() } = {}) {
+  if (preferred && preferred !== '*') return preferred;
+  const { sessions } = agentStatus(state, agent, { now });
+  // a session that is on a turn or listening right now (not a "working" line from long ago)
+  const live = sessions.find((p) => p.project && (p.state === 'listening' || (p.state === 'working' && now - p.ts < STALE_MS)));
+  if (live) return live.project;
+  let best = null;
+  const consider = (ts, project) => {
+    if (ts && project && (!best || ts > best.ts)) best = { ts, project };
+  };
+  for (const p of sessions) consider(p.ts, p.project);
+  for (const i of state.items.values()) {
+    if (i.from === agent) consider(i.created_at, i.project);
+    for (const m of i.messages) if (m.author === agent && !m.system) consider(m.ts, i.project);
+  }
+  return best?.project || fallback;
+}
+
+/** The open ping from `from` to `agent` in `project`, if there is one. */
+export function openPing(state, { from, agent, project }) {
+  return [...state.items.values()].find((i) => i.is_ping && !i.closed && i.from === from && i.to.includes(agent) && i.project === project) || null;
+}
+
+/**
+ * The events for `from` pinging `agent` in `project`, with an optional message: a new ping, or
+ * one more message on the open one. Returns { id, events, again }.
+ */
+export function pingEvents(state, { from, agent, project, message = '', branch = '', worktree = '', now = Date.now() }) {
+  const text = String(message || '').trim();
+  const open = openPing(state, { from, agent, project });
+  if (open) {
+    const body = text || `Ping again: ${PING_TEXT.toLowerCase()}`;
+    return { id: open.id, again: true, events: [makeEvent(from, 'message.add', { id: newMessageId(), item_id: open.id, body }, now)] };
+  }
+  const id = newItemId('question');
+  const first = text.split(/\r?\n/)[0].trim();
+  const title = first ? `Ping: ${first.length > 120 ? first.slice(0, 119) + '…' : first}` : `Ping: ${PING_TEXT.toLowerCase()}`;
+  return {
+    id,
+    again: false,
+    events: [makeEvent(from, 'item.create', { id, kind: 'question', title, body: text, project, branch, worktree, to: [agent], priority: 'normal', tags: [PING_TAG] }, now)],
+  };
+}
+
+/**
+ * Where a ping stands. The ask is the ping itself or the sender's latest message on it; after
+ * that: when the agent was shown it (its receipt), and its answer (a reply, or resolving it).
+ */
+export function pingInfo(item) {
+  if (!item?.is_ping) return null;
+  const agent = item.to[0] || null;
+  let askedAt = item.created_at;
+  let ask = item.body;
+  for (const m of item.messages) {
+    if (!m.system && m.author === item.from) {
+      askedAt = m.ts;
+      ask = m.body;
+    }
+  }
+  const after = item.messages.filter((m) => m.ts >= askedAt && m.author === agent);
+  const reply = after.filter((m) => !m.system).pop();
+  const resolved = item.resolved_by === agent && item.resolved_at >= askedAt ? item.resolved_at : null;
+  const answeredAt = reply?.ts ?? resolved;
+  const answer = reply ? reply.body : resolved ? item.resolution || '' : '';
+  const seen = after.find((m) => m.seen);
+  return { agent, from: item.from, askedAt, ask, seenAt: seen?.ts ?? answeredAt ?? null, answeredAt: answeredAt ?? null, answer, closed: item.closed };
+}
+
+/** What will become of a ping to `agent` in `project`, judging by its status there. */
+export function pingHint(state, agent, project, now = Date.now()) {
+  const a = agentStatus(state, agent, { project, now });
+  const s = a.sessions.find((x) => x.project === project);
+  if (!s) {
+    return a.lastSeen
+      ? `No ${agent} session has reported from ${project}: it sees this the next time it checks ccchat there, or when ccchat watch starts it.`
+      : `${agent} hasn't used ccchat yet.`;
+  }
+  if (s.state === 'listening') return `${agent} is listening: it should see this within seconds.`;
+  if (s.state === 'working') return `${agent} is on a turn (${age(s.since, now)}): it sees this when the turn ends. If that is taking long, it may be waiting on a prompt in its terminal.`;
+  return `${agent} is idle and nothing is listening: ccchat watch starts it, if watch runs on that machine. If not, open ${agent} there.`;
+}
+
+/** Pings to `agent`, latest ask first; only open ones unless `all`. */
+export function pingsFor(state, agent, { project = '*', all = false } = {}) {
+  return [...state.items.values()]
+    .filter((i) => i.is_ping && i.to.includes(agent) && (all || !i.closed) && (project === '*' || i.project === project))
+    .map((item) => ({ item, ...pingInfo(item) }))
+    .sort((a, b) => b.askedAt - a.askedAt);
 }
 
 /** Who does an item: its `to` (expanded), or its author when nobody was named. */

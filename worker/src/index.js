@@ -238,6 +238,8 @@ export class Room extends DurableObject {
     for (const e of events) {
       if (e.actor === HUMAN || e.type === 'agent.status') continue; // status lines never buzz the phone
       const d = e.data;
+      // bookkeeping you can see in the thread but needn't be buzzed for ("codex has seen this")
+      if (e.type === 'message.add' && d.system && d.quiet) continue;
       const itemId = d.item_id || d.id;
       const it = this.sql.exec('SELECT * FROM items_idx WHERE id = ?', itemId).toArray()[0];
       if (!it) continue;

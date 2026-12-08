@@ -125,6 +125,29 @@ Status lines never wake anyone and never notify your phone. Only the newest line
 and repo is kept: the CLI and the Worker drop the ones it replaces, so the log doesn't grow
 with every turn.
 
+### Pinging an agent
+
+When an agent seems to have gone quiet, or it ended its turn with a question in its terminal
+instead of asking you through ccchat, tap **📣 Ping** on its card. You can add a message
+("what happened with the migration?"). From a terminal: `ccchat ping codex ["message"]`, or
+`ccchat ping all`.
+
+- **It goes where the agent is**: the repo where a session of it is working or listening, else
+  where it last worked. In the CLI, `--here` or `--project` chooses.
+- **It reaches the agent like any question for it.** A listening stop hook gets it within
+  seconds. An agent that is idle is started by `ccchat watch`, which resumes its last session,
+  so it remembers what it was doing. An agent on a turn sees it when the turn ends.
+- **The agent answers first.** Its inbox opens with the ping. It says what it is doing, what it
+  finished and what is in its way. Anything it needs from you, it posts as its own decision or
+  question, so you can answer it from your phone.
+- **You see how far it got.** The agent's card shows when you pinged, when the agent was shown
+  the ping ("seen"), and its answer. Until then, the card says what to expect from the agent's
+  state. If an agent has been "working" for a long time and hasn't seen the ping, it may be
+  waiting on a prompt in its terminal. When `ccchat watch` holds off because the agent looks
+  busy, it says so on the ping.
+- **One ping at a time.** Pinging again adds to the open ping. "Seen" receipts and watch's
+  notes don't buzz your phone; the answer does.
+
 ## Plans: one agent orchestrating the others
 
 A plan is an ordinary task, its **goal**, tagged as a plan, and the items that belong to it.
@@ -242,6 +265,7 @@ Run `ccchat help`. The main ones:
 | `reply`, `resolve`, `start`, `cancel`, `reopen`, `set`, `link`, `attach` | respond |
 | `wait ID` / `wait --inbox` | block until something happens |
 | `agents`, `status ["text"] [--item ID] [--idle]` | who is doing what; set your own line |
+| `ping AGENT\|all ["message"]` | ask an agent where things stand; it answers first |
 | `plan apply FILE`, `plan show [ID]`, `plan list`, `plan template`, `assign ID AGENT`, `--plan ID` on new items | plans: lay out a goal and its work, hand it out |
 | `install-hooks`, `hook stop`, `hook prompt`, `watch` | wake agents when you reply, and keep their status current |
 | `serve`, `sync [--watch]`, `config`, `install-skills`, `doctor` | system |
