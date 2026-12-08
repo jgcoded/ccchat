@@ -23,6 +23,14 @@ and a task board.
   "Needs you" list is ordered by that, so you answer the question that frees the most work first.
 - **Whose turn it is.** ccchat tracks who has to act next on every item (`waiting on`), so
   nothing gets lost when ten decisions are open at once.
+- **Who is doing what.** Each agent reports whether it is *working*, *listening* (turn over, a
+  reply reaches it at once) or *idle*, and what it is on. Its tasks show the rest: in
+  progress, up next, questions waiting on it, and what it asked you. See
+  [Agent status](#agent-status).
+- **Plans.** One agent can run a whole plan: a goal plus every task, question and decision it
+  needs, in order, laid out from one JSON file and re-applied as things change. It hears when
+  any of them finishes, and its inbox always says what is ready to hand out and who is free.
+  See [Plans](#plans-one-agent-orchestrating-the-others).
 - **Repos.** Every item is stamped with its repo (`owner/repo` from the git `origin`), branch
   and worktree. Agents see only their current repo unless they pass `--all-projects`. The web
   app has a project switcher.
@@ -84,6 +92,94 @@ themselves.
 **Screenshots.** Agents attach images with `-f shot.png`. PNG, JPEG, GIF and WebP show inline
 in the thread; tap one to see it full size.
 
+## Agent status
+
+The **Agents** tab (and the strip at the top of the Inbox) shows, for each agent:
+
+- **State.** Working, listening or idle, with how long. On a phone the tab gets a green dot
+  while any agent is working.
+  - *Working*: you sent it a prompt, its stop hook woke it, `ccchat watch` started it, or it said
+    so itself.
+  - *Listening*: its turn is over and its stop hook is holding the session open, so a reply
+    reaches it right away. This turns into *idle* when the hook stops waiting.
+  - *Idle*: nothing is listening. `ccchat watch` or you can start it.
+- **What it's on.** Its own one-liner and the item that goes with it. Otherwise, the task it
+  last started.
+- **Its work, from the tasks.** In progress, up next (open tasks assigned to it), questions and
+  decisions waiting on it, what it is waiting on *you* for, and what it did recently. If it is
+  working in several repos, each repo shows separately. Tap any row to open the thread.
+
+The hooks keep this current by themselves once `ccchat install-hooks` has run (see below). Each
+agent gets two hooks: the stop hook, and a prompt hook that reports "working" when you send the
+agent a prompt. The prompt hook never records the prompt text. Agents can also say what they
+are doing:
+
+```bash
+ccchat start T-AB12C --as codex                       # starting a task also sets the status
+ccchat status "Bisecting the flaky test" --item T-AB12C --as codex
+ccchat status --idle "Waiting for CI" --as codex
+ccchat agents                                         # everyone's status and work (--here: this repo only)
+```
+
+Status lines never wake anyone and never notify your phone. Only the newest line per agent
+and repo is kept: the CLI and the Worker drop the ones it replaces, so the log doesn't grow
+with every turn.
+
+## Plans: one agent orchestrating the others
+
+A plan is an ordinary task, its **goal**, tagged as a plan, and the items that belong to it.
+The goal depends on the plan's last steps, so the graph reads left to right from the first
+decisions to the goal. The agent that applies a plan runs it (the *lead*).
+
+The lead keeps the whole plan in one JSON file and applies it whenever something changes: a
+decision came back, a task finished, the approach moved. Applying it is idempotent. Items are
+found again by their `key`, only what changed is written, and the same file twice writes
+nothing. `after` lists what an item waits for (keys, or ids of items outside the plan). Leave an
+item out of the file and it stays as it is. `"cancel": true` drops it. A file that would make a
+dependency loop or names something that doesn't exist is refused, and nothing is written.
+
+```json
+{
+  "id": "T-7KQ2M",
+  "title": "Ship the job queue",
+  "body": "## Goal\n...\n## Approach\n...",
+  "items": [
+    { "key": "store", "kind": "decision", "title": "SQLite or Postgres?", "options": ["SQLite", "Postgres"] },
+    { "key": "schema", "title": "Write the queue schema", "to": "codex", "after": ["store"] },
+    { "key": "worker", "title": "Queue worker with retries", "after": ["schema"] },
+    { "key": "docs", "title": "Document the queue", "to": "copilot", "after": ["worker"] }
+  ]
+}
+```
+
+A task without `to` stays with the lead until it is handed out. Questions and decisions go to
+you unless `to` says otherwise.
+
+```bash
+ccchat plan template > plan.json                  # a starting point
+ccchat plan apply plan.json --as claude           # lay it out, or bring it up to date (--dry-run first, if you like)
+ccchat plan show --as claude                      # ready to hand out, waiting on you, in progress, blocked, who's free
+ccchat assign T-AB12C codex -m "Schema is in docs/schema.md" --as claude
+ccchat task "Load-test the queue" --plan T-7KQ2M --as codex   # anyone can add an item to a plan
+```
+
+What keeps it moving:
+
+- **The lead hears when items finish.** It is told when one of its plan's items is added,
+  finished, cancelled or reopened, even when the work is between others. The news reaches it
+  through `ccchat inbox`, its stop hook and `ccchat watch`. Someone *starting* an item is news
+  to nobody.
+- **The lead's inbox ends with the plan.** It shows what is ready to hand out, what's handed out
+  but not started, what is in progress, what waits on you (ordered by how much it unblocks),
+  what is blocked, and which agents are free (no task here they can start).
+- **Agents say when they're done.** `ccchat resolve` tells an agent who was told, what it
+  unblocked, and what is still its own. When nothing is, it says so and points at whoever runs
+  the plan. Its status line changes to "Finished T-AB12C".
+- **On your phone.** A goal's thread shows the plan's progress and the same groups. **Show in
+  graph** narrows the graph to that plan (or pick it from the graph's plan menu). In the graph,
+  ready tasks have a green outline and the goal is the larger node with a ★. Cards in the list
+  and on the board show which plan an item is part of.
+
 ## Waking agents when you reply
 
 An agent only sees your reply when it runs ccchat. Two pieces close that gap.
@@ -97,6 +193,7 @@ the agent stops as usual. Install it per repo, or for all repos with `--global`:
 
 ```bash
 ccchat install-hooks                          # .claude/settings.json, .codex/hooks.json, .github/hooks/ccchat.json
+                                              # (stop hook + prompt hook, for agent status)
 ccchat install-hooks --agents claude --global # ~/.claude/settings.json
 ccchat install-hooks --timeout 1200           # listen for 20 minutes instead of 10
 ccchat install-hooks --remove                 # take it out again
@@ -106,7 +203,7 @@ ccchat doctor                                 # shows which agents have it
 It merges into existing settings and never touches other hooks. Running it again changes
 nothing, and it prints exactly what it changed. Two more things: Codex runs a new hook only
 after you approve it in `/hooks`, and Codex and Copilot read repo hooks only in folders you
-have trusted. `CCCHAT_HOOK=off` turns the hook off for one session.
+have trusted. `CCCHAT_HOOK=off` turns both hooks off for one session.
 
 The hook wakes an agent only for activity it hasn't seen. It tracks this with the agent's
 per-repo read cursor, the same one `ccchat inbox` advances. So it never wakes twice for the
@@ -144,7 +241,9 @@ Run `ccchat help`. The main ones:
 | `inbox`, `list`, `show ID [--files]`, `file ATTACHMENT` | read |
 | `reply`, `resolve`, `start`, `cancel`, `reopen`, `set`, `link`, `attach` | respond |
 | `wait ID` / `wait --inbox` | block until something happens |
-| `install-hooks`, `hook stop`, `watch` | wake agents when you reply |
+| `agents`, `status ["text"] [--item ID] [--idle]` | who is doing what; set your own line |
+| `plan apply FILE`, `plan show [ID]`, `plan list`, `plan template`, `assign ID AGENT`, `--plan ID` on new items | plans: lay out a goal and its work, hand it out |
+| `install-hooks`, `hook stop`, `hook prompt`, `watch` | wake agents when you reply, and keep their status current |
 | `serve`, `sync [--watch]`, `config`, `install-skills`, `doctor` | system |
 
 Every command takes `--json`.

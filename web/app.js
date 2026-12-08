@@ -1,6 +1,7 @@
 import {
   KINDS, HUMAN, AGENTS, CLOSED, PRIORITIES, buildState, makeEvent, newItemId, newMessageId, newAttachmentId,
-  byImpact, age, statusLabel, expandTo, parseMentions,
+  byImpact, age, statusLabel, expandTo, parseMentions, agentNames, agentStatus, AGENT_STATE_LABELS,
+  ownersOf, plansOf, planStatus,
 } from './model.js';
 import { markdown, esc } from './md.js';
 import { Graph } from './graph.js';
@@ -24,6 +25,7 @@ const S = {
   showPeople: false,
   showDone: false,
   boardWho: '',
+  plan: localStorage.getItem('plan') || '', // graph: only this plan's items
   boardAllKinds: localStorage.getItem('boardAllKinds') === '1',
   token: localStorage.getItem('token') || '',
   me: null,
@@ -211,9 +213,10 @@ document.addEventListener('scroll', (e) => {
   if (e.target === el) stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
 }, true);
 
+const SIDE_VIEWS = ['graph', 'tasks', 'agents'];
 function setView(v) {
   document.body.dataset.view = v;
-  if (v === 'graph' || v === 'tasks') { S.side = v; localStorage.setItem('side', v); }
+  if (SIDE_VIEWS.includes(v)) { S.side = v; localStorage.setItem('side', v); }
   render();
 }
 
@@ -221,6 +224,7 @@ function setView(v) {
 
 function render() {
   renderTop();
+  renderStrip();
   renderList();
   renderThread();
   renderSide();
@@ -250,7 +254,8 @@ function card(i) {
   if (i.priority === 'urgent' || i.priority === 'high') pills.push(`<span class="pill hi">${i.priority}</span>`);
   if (i.blocking && !i.closed) pills.push(`<span class="pill warn">blocking ${esc(i.from)}</span>`);
   if (i.unblocks && !i.closed) pills.push(`<span class="pill impact" title="open items waiting on this">unblocks ${i.unblocks}</span>`);
-  if (i.is_blocked) pills.push(`<span class="pill warn">blocked by ${i.blocked_by.map(esc).join(', ')}</span>`);
+  if (i.is_blocked && !i.is_plan) pills.push(`<span class="pill warn">blocked by ${i.blocked_by.map(esc).join(', ')}</span>`);
+  pills.push(planPill(i));
   if (i.messages.length) pills.push(`<span class="pill">${i.messages.length} 💬</span>`);
   if (i.attachments.length) pills.push(`<span class="pill">${i.attachments.length} 📎</span>`);
   if (S.project === '*') pills.push(`<span class="pill proj">${esc(i.project)}</span>`);
@@ -275,8 +280,10 @@ function renderList() {
   const items = visible().filter(matches);
   const open = items.filter((i) => !i.closed);
   const you = open.filter(needsMe).sort(byImpact);
-  const blocked = open.filter((i) => !needsMe(i) && i.is_blocked).sort(byImpact);
-  const rest = open.filter((i) => !needsMe(i) && !i.is_blocked).sort((a, b) => b.last_activity - a.last_activity);
+  // A plan's goal waits on its steps by design: it isn't "blocked" the way a stuck item is.
+  const stuck = (i) => i.is_blocked && !i.is_plan;
+  const blocked = open.filter((i) => !needsMe(i) && stuck(i)).sort(byImpact);
+  const rest = open.filter((i) => !needsMe(i) && !stuck(i)).sort((a, b) => b.last_activity - a.last_activity);
   const done = items.filter((i) => i.closed).sort((a, b) => (b.resolved_at || 0) - (a.resolved_at || 0));
   const sec = (title, list, cls = '', extra = '') =>
     `<div class="section ${cls}">${title}<span class="count">${list.length}</span>${extra}</div>${list.map(card).join('')}`;
@@ -373,7 +380,7 @@ function renderThread() {
   actions.push(`<button class="btn small" data-act="edit" type="button">${S.editing ? 'Done editing' : '✎ Edit'}</button>`);
 
   $('#tHead').innerHTML = `
-    <div class="row"><button class="back" data-act="back" type="button">‹ Back</button>${kindTag(i.kind)}<span class="muted" style="font-family:var(--mono);font-size:12px">${i.id}</span><span class="status ${statusClass(i)}">${statusLabel(i)}</span>${i.priority !== 'normal' ? `<span class="pill ${i.priority === 'low' ? '' : 'hi'}">${i.priority}</span>` : ''}${i.unblocks && !i.closed ? `<span class="pill impact">unblocks ${i.unblocks}</span>` : ''}</div>
+    <div class="row"><button class="back" data-act="back" type="button">‹ Back</button>${kindTag(i.kind)}<span class="muted" style="font-family:var(--mono);font-size:12px">${i.id}</span>${i.is_plan && !i.closed ? '' : `<span class="status ${statusClass(i)}">${statusLabel(i)}</span>`}${i.priority !== 'normal' ? `<span class="pill ${i.priority === 'low' ? '' : 'hi'}">${i.priority}</span>` : ''}${i.unblocks && !i.closed ? `<span class="pill impact">unblocks ${i.unblocks}</span>` : ''}${planPill(i, true)}</div>
     <h1>${esc(i.title)}</h1>
     <div class="meta">${av(i.from)} <b>${esc(i.from)}</b> → ${to.map((a) => av(a) + ' ' + esc(a)).join(', ') || '—'} · <span class="pill proj">${esc(i.project)}${i.branch ? ' @ ' + esc(i.branch) : ''}</span> · ${age(i.created_at)} ago</div>
     ${i.depends_on.length || i.dependents.length ? `<div class="deps">${i.depends_on.length ? `<span class="muted">Needs</span> ${i.depends_on.map((d) => ref(d) + (S.editing ? `<button class="x" data-undep="${d}" type="button" title="remove">×</button>` : '')).join(' ')}` : ''}${i.dependents.length ? `<span class="muted" style="margin-left:6px">Unblocks</span> ${i.dependents.map(ref).join(' ')}` : ''}</div>` : ''}
@@ -383,6 +390,7 @@ function renderThread() {
   const parts = [];
   const bodyFiles = i.attachments.filter((a) => !a.message_id || !st.messages.has(a.message_id));
   parts.push(bubble(i.from, i.created_at, i.body || '*(no details)*', bodyFiles, true, i.kind));
+  if (i.is_plan) parts.push(planPanel(i));
   if (i.options.length) {
     const own = !i.closed && S.ownAnswer === i.id;
     const custom = i.closed && i.status === 'resolved' && !i.options.includes(i.chosen_option) && i.resolution;
@@ -549,24 +557,37 @@ function loadInlineFiles() {
 
 let graph;
 function renderSide() {
+  if (!SIDE_VIEWS.includes(S.side)) S.side = 'graph';
   document.body.dataset.side = S.side;
   document.querySelectorAll('.sidetabs .tab').forEach((b) => b.classList.toggle('on', b.dataset.side === S.side));
   $('#graphPane').classList.toggle('hidden', S.side !== 'graph');
   $('#tasksPane').classList.toggle('hidden', S.side !== 'tasks');
+  $('#agentsPane').classList.toggle('hidden', S.side !== 'agents');
   if (S.side === 'graph') renderGraph();
-  else renderBoard();
+  else if (S.side === 'tasks') renderBoard();
+  else renderAgents();
 }
 
 function renderGraph() {
   graph ||= new Graph($('#graph'), { onSelect: (id) => select(id, { view: !matchMedia('(min-width: 761px)').matches || document.body.dataset.view !== 'graph' }), tip: $('#gTip') });
   $('#gClosed').textContent = S.showClosed ? 'Hide done' : 'Show done';
   $('#gPeople').textContent = S.showPeople ? 'Hide people' : 'Show people';
-  const items = visible();
+  renderPlanPicker();
+  let items = visible();
+  if (S.plan) {
+    // One plan: its goal, its items, and whatever outside them they wait on.
+    const inPlan = items.filter((i) => i.id === S.plan || i.plan === S.plan);
+    const ids = new Set(inPlan.map((i) => i.id));
+    items = [...inPlan, ...items.filter((i) => !ids.has(i.id) && i.dependents.some((d) => ids.has(d)))];
+  }
   const open = new Set(items.filter((i) => !i.closed).map((i) => i.id));
   // closed items stay visible while something open still hangs off them
   const keep = items.filter((i) => S.showClosed || open.has(i.id) || i.dependents.some((d) => open.has(d)) || i.id === S.selected);
   const ids = new Set(keep.map((i) => i.id));
-  const nodes = keep.map((i) => ({ id: i.id, kind: i.kind, title: i.title, closed: i.closed, blocked: i.is_blocked, needsMe: needsMe(i), depth: i.depth }));
+  const nodes = keep.map((i) => ({
+    id: i.id, kind: i.kind, title: i.title, closed: i.closed, blocked: i.is_blocked && !i.is_plan, needsMe: needsMe(i), depth: i.depth,
+    goal: i.is_plan, ready: i.ready, who: i.closed ? [] : ownersOf(i, S.st.actors),
+  }));
   const edges = S.st.edges.filter((e) => ids.has(e.from) && ids.has(e.to)).map((e) => ({ source: e.to, target: e.from, type: 'dep', open: !S.st.items.get(e.to).closed }));
   if (S.showPeople) {
     const counts = {};
@@ -574,6 +595,66 @@ function renderGraph() {
     for (const [a, n] of Object.entries(counts)) nodes.push({ id: `actor:${a}`, actor: true, title: a, count: n, depth: 0 });
   }
   graph.setData(nodes, edges, S.selected);
+}
+
+function renderPlanPicker() {
+  const plans = plansOf(S.st, { project: S.project });
+  if (S.plan && !plans.some((p) => p.id === S.plan)) {
+    const p = S.st.items.get(S.plan);
+    if (!p || !p.is_plan || (S.project !== '*' && p.project !== S.project)) S.plan = '';
+    else plans.unshift(p); // a finished plan you picked stays pickable
+  }
+  const sel = $('#gPlan');
+  sel.classList.toggle('hidden', !plans.length && !S.plan);
+  const html = `<option value="">All work</option>${plans.map((p) => { const s = planStatus(S.st, p.id); return `<option value="${p.id}">Plan: ${esc(p.title.slice(0, 40))} (${s.done}/${s.total})</option>`; }).join('')}`;
+  if (sel.innerHTML !== html) sel.innerHTML = html;
+  sel.value = S.plan;
+}
+
+function setPlan(id) {
+  S.plan = id || '';
+  localStorage.setItem('plan', S.plan);
+  graph?.fit();
+}
+
+/** A plan's goal: "plan 3/8"; an item in one: the plan's name. In the thread head (`link`), a link to it. */
+function planPill(i, link = false) {
+  if (i.is_plan) {
+    const s = planStatus(S.st, i.id);
+    return `<span class="pill plan" title="A plan: ${s.done} of ${s.total} items done">plan ${s.done}/${s.total}</span>`;
+  }
+  const root = i.plan && S.st.items.get(i.plan);
+  if (!root) return '';
+  const name = esc(root.title.length > 28 ? root.title.slice(0, 27) + '…' : root.title);
+  return link
+    ? `<a class="pill plan" href="#/item/${root.id}" title="Part of the plan ${esc(root.title)}">◆ ${name}</a>`
+    : `<span class="pill plan" title="Part of the plan ${esc(root.title)}">◆ ${name}</span>`;
+}
+
+/** On a plan's goal: where it stands, what is ready, what waits on you, who is free. */
+function planPanel(root) {
+  const p = planStatus(S.st, root.id);
+  const row = (i, extra = '') => {
+    const who = ownersOf(i, S.st.actors);
+    return `<button class="arow" data-open="${i.id}" type="button">${kindTag(i.kind)}<span class="id">${i.id}</span><span class="t">${esc(i.title)}</span>${extra}<span class="avs">${who.map((a) => av(a)).join('')}</span></button>`;
+  };
+  const group = (label, list, cls = '', extra = () => '') =>
+    list.length ? `<div class="agroup ${cls}"><h4>${label}<span class="count">${list.length}</span></h4>${list.map((i) => row(i, extra(i))).join('')}</div>` : '';
+  const done = p.members.filter((i) => i.closed).sort((a, b) => (b.resolved_at || 0) - (a.resolved_at || 0));
+  const pct = p.total ? Math.round((100 * p.done) / p.total) : 0;
+  const unb = (i) => { const n = i.unblocks - 1; return n > 0 ? `<span class="pill impact">unblocks ${n}</span>` : ''; };
+  return `<div class="planbox">
+    <div class="phead"><span class="lbl">Plan</span><span>${p.done} of ${p.total} done</span><span class="muted">run by ${av(p.lead)} ${esc(p.lead)}</span><span style="flex:1"></span><button class="btn small" data-plan-graph="${root.id}" type="button">Show in graph</button></div>
+    <div class="bar"><i style="width:${pct}%"></i></div>
+    ${group('Waiting on you', p.needsYou, 'you', unb)}
+    ${group(`Ready, for ${esc(p.lead)} to hand out`, p.handOut, 'ready', unb)}
+    ${group('Ready, handed out', p.queued, 'ready', unb)}
+    ${group('In progress', p.doing, 'doing', (i) => `<span class="muted age">${age(i.updated_at)}</span>`)}
+    ${group('Blocked', p.blocked, '', (i) => `<span class="pill warn">needs ${i.blocked_by.join(', ')}</span>`)}
+    ${done.length ? `<details class="agroup"><summary><h4>Done<span class="count">${done.length}</span></h4></summary>${done.map((i) => row(i)).join('')}</details>` : ''}
+    ${!p.members.length ? `<div class="muted">No items yet. The agent running it lays them out with <code>ccchat plan apply</code>.</div>` : ''}
+    ${p.open.length && (p.handOut.length || p.free.length) ? `<div class="muted pfree">Free: ${p.free.length ? p.free.map((a) => av(a) + ' ' + esc(a)).join(', ') : 'nobody, every agent has work it can do here'}</div>` : ''}
+  </div>`;
 }
 
 const COLS = [
@@ -613,11 +694,101 @@ function taskCard(i) {
   return `<div class="tcard${i.id === S.selected ? ' sel' : ''}" data-id="${i.id}" draggable="true" role="button" tabindex="0">
     <div class="r">${i.kind !== 'task' ? kindTag(i.kind) : ''}<span style="font-family:var(--mono);font-size:11px">${i.id}</span>${isUnread(i) ? '<span class="unread"></span>' : ''}<span class="sp"></span>${age(i.last_activity)}</div>
     <div class="t">${esc(i.title)}</div>
-    <div class="r">${to.map((a) => av(a)).join('')}${i.priority === 'high' || i.priority === 'urgent' ? `<span class="pill hi">${i.priority}</span>` : ''}${i.is_blocked ? `<span class="pill warn">needs ${i.blocked_by.join(', ')}</span>` : ''}${i.unblocks && !i.closed ? `<span class="pill impact">unblocks ${i.unblocks}</span>` : ''}${S.project === '*' ? `<span class="pill proj">${esc(i.project)}</span>` : ''}${i.messages.length ? `<span class="pill">${i.messages.length} 💬</span>` : ''}</div>
+    <div class="r">${to.map((a) => av(a)).join('')}${i.priority === 'high' || i.priority === 'urgent' ? `<span class="pill hi">${i.priority}</span>` : ''}${i.is_blocked && !i.is_plan ? `<span class="pill warn">needs ${i.blocked_by.join(', ')}</span>` : ''}${i.unblocks && !i.closed ? `<span class="pill impact">unblocks ${i.unblocks}</span>` : ''}${planPill(i)}${S.project === '*' ? `<span class="pill proj">${esc(i.project)}</span>` : ''}${i.messages.length ? `<span class="pill">${i.messages.length} 💬</span>` : ''}</div>
     ${i.closed && i.resolution && i.resolution !== KINDS[i.kind].done ? `<div class="muted" style="font-size:12px;margin-top:5px">${esc(i.resolution.slice(0, 140))}</div>` : ''}
     ${qa.length ? `<div class="qa">${qa.join('')}</div>` : ''}
   </div>`;
 }
+
+// ------------------------------------------------------------------ agents: who is doing what
+
+function agentsNow() {
+  const now = Date.now();
+  return agentNames(S.st)
+    .map((a) => agentStatus(S.st, a, { project: S.project, now }))
+    .filter((a) => AGENTS.includes(a.actor) || a.lastSeen);
+}
+
+/** One line under the agent's name: what it said, or what its state means for you. */
+function agentLine(a) {
+  if (a.text) return esc(a.text);
+  if (a.state === 'working') return a.focus ? '' : 'On a turn';
+  if (a.state === 'listening') return 'Turn over, still listening: a reply reaches it right away';
+  if (a.state === 'idle') return 'Not listening: <code>ccchat watch</code> (or you) can start it';
+  const away = a.elsewhere[0];
+  if (away) return `Nothing in this project. ${AGENT_STATE_LABELS[away.state]} in ${esc(away.project)} · ${age(away.since)}`;
+  return a.lastSeen
+    ? `Last active ${age(a.lastSeen)} ago. Run <code>ccchat install-hooks</code> in its repo to see live status.`
+    : 'Not seen yet';
+}
+
+function stateBadge(a) {
+  const label = a.state === 'unknown' && a.elsewhere?.length ? 'In another repo' : AGENT_STATE_LABELS[a.state];
+  return `<span class="astate ${a.state}"><i class="sdot"></i>${label}</span>`;
+}
+
+function renderStrip() {
+  const list = agentsNow();
+  const html = list.map((a) => `<button class="achip ${a.state}" data-agents="${esc(a.actor)}" type="button" title="${esc(a.actor)}: ${AGENT_STATE_LABELS[a.state]}${a.text ? ' · ' + esc(a.text) : ''}">${av(a.actor)}<i class="sdot"></i><span>${a.state === 'unknown' ? esc(a.actor) : AGENT_STATE_LABELS[a.state].toLowerCase()}</span></button>`).join('');
+  const el = $('#agentStrip');
+  if (el.innerHTML !== html) el.innerHTML = html;
+  $('#tabAgentDot').classList.toggle('hidden', !list.some((a) => a.state === 'working'));
+}
+
+/** `home`: the repo the agent's card is about; other repos get a tag. */
+function agentRow(i, home, extra = '') {
+  const proj = S.project === '*' && i.project !== home ? `<span class="pill proj">${esc(i.project)}</span>` : '';
+  return `<button class="arow" data-open="${i.id}" type="button">${kindTag(i.kind)}<span class="id">${i.id}</span><span class="t">${esc(i.title)}</span>${i.is_blocked && !i.is_plan ? '<span class="pill warn">blocked</span>' : ''}${proj}${extra}</button>`;
+}
+
+function agentCard(a) {
+  const working = a.state === 'working';
+  const focus = working ? a.focus : null;
+  const group = (label, list, cls = '', max = 4) =>
+    list.length
+      ? `<div class="agroup ${cls}"><h4>${label}<span class="count">${list.length}</span></h4>${list.slice(0, max).map((i) => agentRow(i, a.project)).join('')}${list.length > max ? `<div class="more">+${list.length - max} more</div>` : ''}</div>`
+      : '';
+  const doing = a.doing.filter((i) => i !== focus);
+  const others = a.sessions.slice(1).map((s) => `<div class="asess">${stateBadge(s)} in ${esc(s.project || '?')} · ${age(s.since)}${s.text ? ` · ${esc(s.text)}` : ''}</div>`).join('');
+  const recent = a.recent.map((r) => `<button class="arow recent" data-open="${r.item.id}" type="button"><span class="what">${esc(r.what)}</span><span class="id">${r.item.id}</span><span class="t">${esc(r.item.title)}</span><span class="age">${age(r.ts)}</span></button>`).join('');
+  const line = agentLine(a);
+  return `<article class="agent ${a.state}${a.needsYou.length ? ' needs' : ''}">
+    <header>${av(a.actor, true)}<div class="who"><b>${esc(a.actor)}</b>${stateBadge(a)}${a.since ? `<span class="muted">${age(a.since)}</span>` : ''}${a.stale ? `<span class="pill warn" title="No news from it since">quiet ${age(Math.max(a.since, a.lastSeen))}</span>` : ''}</div>${S.project === '*' && a.project ? `<span class="pill proj">${esc(a.project)}</span>` : ''}</header>
+    ${line ? `<p class="aline">${line}</p>` : ''}
+    ${focus ? `<div class="afocus"><span class="lbl">On</span>${agentRow(focus, a.project)}</div>` : ''}
+    ${group('Needs you', a.needsYou, 'you')}
+    ${a.leads.length ? `<div class="agroup"><h4>Runs<span class="count">${a.leads.length}</span></h4>${a.leads.map((p) => agentRow(p, a.project, planPill(p))).join('')}</div>` : ''}
+    ${group(focus ? 'Also in progress' : 'In progress', doing)}
+    ${group('Up next', a.next)}
+    ${group('Asked', a.asked)}
+    ${others ? `<div class="agroup"><h4>Other repos</h4>${others}</div>` : ''}
+    ${recent ? `<details class="agroup"${a.doing.length || a.next.length ? '' : ' open'}><summary><h4>Recent</h4></summary>${recent}</details>` : ''}
+  </article>`;
+}
+
+function renderAgents() {
+  const list = agentsNow();
+  const counts = Object.fromEntries(['working', 'listening', 'idle'].map((k) => [k, list.filter((a) => a.state === k).length]));
+  const summary = Object.entries(counts).filter(([, n]) => n).map(([k, n]) => `${n} ${AGENT_STATE_LABELS[k].toLowerCase()}`).join(' · ');
+  const html = `<div class="ahead2"><span>${summary || 'No agent has reported a status yet'}</span><span class="muted">${S.project === '*' ? 'all projects' : esc(S.project)}</span></div>
+    <div class="agrid">${list.map(agentCard).join('')}</div>`;
+  const el = $('#agentsPane');
+  if (el.innerHTML !== html) {
+    const st = el.scrollTop;
+    // keep "Recent" open/closed as the user left it
+    const open = new Map([...el.querySelectorAll('article.agent')].map((c, n) => [n, c.querySelector('details')?.open]));
+    el.innerHTML = html;
+    el.querySelectorAll('article.agent').forEach((c, n) => { const d = c.querySelector('details'); if (d && open.get(n) != null) d.open = open.get(n); });
+    el.scrollTop = st;
+  }
+}
+
+// States expire with time ("listening" turns into "idle") and ages move on: refresh now and then.
+setInterval(() => {
+  if (document.hidden) return;
+  renderStrip();
+  if (S.side === 'agents') renderAgents();
+}, 30000);
 
 // ------------------------------------------------------------------ actions
 
@@ -797,6 +968,22 @@ document.addEventListener('click', async (e) => {
   }
   const tab = t.closest('#tabbar [data-view]');
   if (tab) return setView(tab.dataset.view);
+  if (t.closest('[data-agents]')) {
+    if (matchMedia('(max-width: 1100px)').matches) return setView('agents');
+    S.side = 'agents';
+    localStorage.setItem('side', S.side);
+    return render();
+  }
+  const pg = t.closest('[data-plan-graph]');
+  if (pg) {
+    setPlan(pg.dataset.planGraph);
+    if (matchMedia('(max-width: 1100px)').matches) return setView('graph');
+    S.side = 'graph';
+    localStorage.setItem('side', S.side);
+    return render();
+  }
+  const op = t.closest('[data-open]');
+  if (op) return select(op.dataset.open, { view: true });
   const who = t.closest('[data-who]');
   if (who) { S.boardWho = who.dataset.who; return render(); }
   if (t.closest('[data-allkinds]')) { S.boardAllKinds = !S.boardAllKinds; localStorage.setItem('boardAllKinds', S.boardAllKinds ? '1' : '0'); return render(); }
@@ -856,6 +1043,7 @@ $('#newBtn').onclick = () => openNew();
 $('#gFit').onclick = () => graph?.fit();
 $('#gClosed').onclick = () => { S.showClosed = !S.showClosed; render(); };
 $('#gPeople').onclick = () => { S.showPeople = !S.showPeople; render(); };
+$('#gPlan').onchange = (e) => { setPlan(e.target.value); render(); };
 
 function route() {
   const m = location.hash.match(/^#\/item\/([A-Z]-[0-9A-Z]{5})/i);

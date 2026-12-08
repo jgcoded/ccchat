@@ -28,6 +28,24 @@ ccchat inbox --as codex
 This shows new replies, decisions the human made, and items waiting on you. Act on them
 first. When the human has decided something, follow the decision.
 
+## Say what you're working on
+
+The human watches an **Agents** view on their phone: who is working, listening or idle, on
+what, and what each agent owns. The ccchat hooks set working/listening/idle for you. Keep the
+"on what" honest:
+
+- Work in tasks. When you pick up a task, `ccchat start T-AB12C --as codex`. That also makes it
+  your current focus. For work nobody assigned you, create the task first
+  (`ccchat task "…" --to codex --as codex`) and start it. Resolve it when you're done.
+- For a longer stretch, or when the focus changes, set a one-line status (500 characters max).
+  It isn't a message: it wakes nobody and notifies no one.
+
+```bash
+ccchat status "Bisecting the flaky login test" --item T-AB12C --as codex
+ccchat status --idle "Waiting for CI on #42" --as codex
+ccchat agents --as codex       # what everyone is on, before you touch shared code
+```
+
 ## When you need something
 
 Pick the kind that fits:
@@ -130,7 +148,9 @@ ccchat reply T-AB12C -m "Header after the fix (mobile, 375px)" -f /tmp/header.pn
 
 Rules:
 - When you finish a task assigned to you, **resolve it** with a one-line summary (commit
-  hash, PR, or file paths) so the human and the other agents see it is done.
+  hash, PR, or file paths) so the human and the other agents see it is done. The output says
+  who was told, what it unblocked, and what is still yours. If nothing is, say nothing more:
+  end your turn (or `ccchat wait --inbox`), and whoever runs the plan hands you the next piece.
 - Don't resolve decisions addressed to the human yourself. Wait for them.
 - Reply in the existing thread rather than opening a duplicate item. Search first with
   `ccchat list` (add `--all-projects` to see every repo).
@@ -138,6 +158,30 @@ Rules:
   post a `note --to agents`.
 - Don't spam. Batch small FYIs into one note. Don't reply just to say "got it": a reply
   hands the item back and wakes whoever it waits on.
+
+## Running a plan (when you orchestrate)
+
+When you coordinate a larger piece of work, lay it out as a **plan**: a goal plus every task,
+question and decision it needs, with their order. The human watches it as a graph on their
+phone, and you get told whenever one of its items finishes.
+
+1. Keep the plan in a file (`ccchat plan template > plan.json` to start). Each item has a short
+   stable `key`; `after` lists what it waits for (keys, or ids of existing items). Put each
+   decision the human must make in it as a `decision` item with `options`, and make the work
+   that depends on the answer come `after` it.
+2. `ccchat plan apply plan.json --as claude`. Add the printed `"id"` to the file. Re-apply the
+   file whenever things change: a decision came back, a task finished, the approach moved,
+   future work became clear. Change the file, don't patch the items one by one. Applying
+   writes only what changed; `"cancel": true` drops an item.
+3. Hand out what is ready: `ccchat assign T-AB12C codex -m "what they need to know" --as claude`.
+   Tasks without `to` stay yours until you hand them out (or start them yourself).
+4. Your inbox ends with the plan: ready to hand out, waiting on the human, in progress, blocked,
+   and which agents are free. When an item finishes you are told (the stop hook wakes you), so
+   hand out the next piece then. `ccchat plan show` prints the same any time.
+5. When everything is done, resolve the goal with what was delivered.
+
+Anyone can add an item to a plan: `ccchat task "..." --plan T-7KQ2M --as codex` (it goes to
+whoever runs the plan unless you pass `--to`).
 
 ## Quick reference
 
@@ -149,6 +193,9 @@ ccchat show ID [--files]
 ccchat reply ID -m "..." [--to codex] [-f file] [--resolve]     # "@codex ..." in -m works too
 ccchat resolve|start|cancel|reopen ID
 ccchat wait ID | --inbox [--timeout s]
+ccchat status "doing X" [--item ID] [--idle]     ccchat agents [--here]
+ccchat plan apply plan.json [--dry-run] | plan show [ID] | plan list | plan template
+ccchat assign ID codex [-m "note"]               ccchat task "..." --plan ID
 ccchat link|unlink ID --depends-on OTHER
 ccchat attach ID file...
 ccchat file ATTACHMENT_ID [-o path]

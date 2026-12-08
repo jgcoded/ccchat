@@ -116,10 +116,19 @@ export async function sync(store, cfg, { timeoutMs = 8000 } = {}) {
   for (;;) {
     const batch = store.unpushedEvents(500);
     if (!batch.length) break;
-    await call(cfg, 'POST', '/api/events', {
-      json: { events: batch.map(({ id, ts, actor, type, data }) => ({ id, ts, actor, type, data })) },
-      timeoutMs,
-    });
+    try {
+      await call(cfg, 'POST', '/api/events', {
+        json: { events: batch.map(({ id, ts, actor, type, data }) => ({ id, ts, actor, type, data })) },
+        timeoutMs,
+      });
+    } catch (err) {
+      // A Worker deployed before agent status existed refuses the whole batch over one status
+      // line. Status lines are disposable: keep them local and send the rest.
+      const status = batch.filter((e) => e.type === 'agent.status');
+      if (!status.length || !/HTTP 400.*unknown event type/.test(err.message)) throw err;
+      store.markPushed(status.map((e) => e.id));
+      continue;
+    }
     store.markPushed(batch.map((e) => e.id));
     pushedEvents += batch.length;
   }

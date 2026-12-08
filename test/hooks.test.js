@@ -47,7 +47,7 @@ function hook(home, agent, payload, args = [], { cwd = tmp, env = {} } = {}) {
     const t0 = Date.now();
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (err += d));
-    child.on('close', (code) => resolve({ code, out, err, ms: Date.now() - t0, json: tryJson(out) }));
+    child.on('close', (code) => resolve({ code, out, err, ms: Date.now() - t0, end: Date.now(), json: tryJson(out) }));
     child.stdin.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
   });
 }
@@ -162,18 +162,33 @@ test('hook: a reply wakes each tool with its inbox; the loop guard never re-bloc
     const q = (await ccJson(home, ['question', `${agent}: which port?`, '--as', agent, '--to', 'me'], repo)).item.id;
     const payload = fixtures(repo, `sess-${agent}`)[agent];
     const waiting = hook(home, agent, payload, ['--timeout', '30']);
-    await new Promise((r) => setTimeout(r, 2000));
-    // the hook announced itself as a waiting session
-    const presence = fs.readdirSync(path.join(home, 'sessions')).filter((n) => n.startsWith(`${agent}@acme_wake@`));
-    assert.equal(presence.length, 1, `${agent} presence`);
+    // the hook announces itself as a waiting session (a slow machine needs a few seconds to get there)
+    const listening = () => {
+      try {
+        return fs.readdirSync(path.join(home, 'sessions')).filter((n) => n.startsWith(`${agent}@acme_wake@`));
+      } catch {
+        return [];
+      }
+    };
+    for (let t = Date.now(); !listening().length && Date.now() - t < 20_000; ) await new Promise((r) => setTimeout(r, 200));
+    assert.equal(listening().length, 1, `${agent} presence`);
+    // ... and as "listening" for the phone's Agents view
+    const st = await ccJson(home, ['agents', '--here', '--as', 'me'], repo);
+    assert.equal(st.agents.find((a) => a.actor === agent).state, 'listening', `${agent} status`);
+    const sent = Date.now();
     await cc(home, ['reply', q, '-m', `use 8080 (${agent}); "quotes" & $(no) \`shell\``, '--as', 'me'], repo);
     const r = await waiting;
     assertCleanJson(r);
     assert.equal(r.json.decision, 'block', `${agent}: ${r.err}`);
-    assert.ok(r.ms < 15_000, `${agent} woke after ${r.ms}ms`);
+    assert.ok(r.end - sent < 15_000, `${agent} woke ${r.end - sent}ms after the reply`);
     assert.match(r.json.reason, new RegExp(`new activity for you \\(${agent}\\) in acme/wake`));
     assert.ok(r.json.reason.includes(`use 8080 (${agent}); "quotes" & $(no) \`shell\``), r.json.reason);
     assert.match(r.json.reason, new RegExp(q));
+    if (agent === 'claude') {
+      // the phone now shows it working on what woke it
+      const w = (await ccJson(home, ['agents', '--here', '--as', 'me'], repo)).agents.find((a) => a.actor === agent);
+      assert.deepEqual([w.state, w.text, w.focus?.id], ['working', `Picking up ${q}`, q]);
+    }
 
     // the tool runs the hook again after the agent's next turn (stop_hook_active: true):
     // the cursor moved, so the same reply must not block again
@@ -184,6 +199,9 @@ test('hook: a reply wakes each tool with its inbox; the loop guard never re-bloc
   // each wake-up advanced only that agent's cursor, and only past activity that was for it
   const inbox = await ccJson(home, ['inbox', '--as', 'claude', '--peek'], repo);
   assert.equal(inbox.new_activity.length, 0);
+  // and the last stop found nothing new, so each one is idle now
+  const all = (await ccJson(home, ['agents', '--here', '--as', 'me'], repo)).agents;
+  assert.deepEqual(all.map((a) => [a.actor, a.state]), [['claude', 'idle'], ['codex', 'idle'], ['copilot', 'idle']]);
 });
 
 test('hook: an @mention from another agent wakes just that agent', async () => {

@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildState, validateEvent } from '../web/model.js';
+import { buildState, validateEvent, EVENT_TYPES } from '../web/model.js';
 
 let DatabaseSync;
 async function loadSqlite() {
@@ -88,19 +88,29 @@ export class Store {
 
   // ---- events
 
-  /** Insert events (local or pulled). Returns number actually inserted. */
+  /**
+   * Insert events (local or pulled). Returns number actually inserted.
+   * Pulled events of a type this version doesn't know (a newer ccchat wrote them) are kept
+   * as they are and ignored when building the state, rather than failing the whole sync.
+   */
   insertEvents(events, { pushed = false } = {}) {
     const stmt = this.db.prepare(
       'INSERT OR IGNORE INTO events (id, ts, actor, type, data, pushed, remote_seq) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    // Only the newest status line per agent and repo matters (see agent.status in model.js),
+    // so drop the ones it replaces. Never the row just inserted: rowids only ever grow.
+    const prune = this.db.prepare(
+      "DELETE FROM events WHERE type = 'agent.status' AND actor = ? AND rowid < ? AND ts <= ? AND IFNULL(json_extract(data, '$.project'), '') = ?",
     );
     let n = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const e of events) {
         const err = validateEvent(e);
-        if (err) throw new Error(`invalid event ${e?.id}: ${err}`);
+        if (err && !(pushed && !EVENT_TYPES.includes(e?.type) && e?.id && Number.isFinite(e?.ts))) throw new Error(`invalid event ${e?.id}: ${err}`);
         const r = stmt.run(e.id, e.ts, e.actor, e.type, JSON.stringify(e.data), pushed ? 1 : 0, e.seq ?? null);
         n += Number(r.changes);
+        if (r.changes && e.type === 'agent.status') prune.run(e.actor, r.lastInsertRowid, e.ts, e.data.project || '');
       }
       this.db.exec('COMMIT');
     } catch (err) {

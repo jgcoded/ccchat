@@ -118,6 +118,7 @@ export class Room extends DurableObject {
           if (cur.rowsWritten > 0) {
             fresh.push(e);
             this.index(e);
+            if (e.type === 'agent.status') this.pruneStatus(e);
           }
         }
         const last = this.sql.exec('SELECT COALESCE(MAX(seq), 0) AS last FROM events').one().last;
@@ -178,6 +179,18 @@ export class Room extends DurableObject {
     }
   }
 
+  // Only the newest status line per agent and repo means anything (see agent.status in
+  // web/model.js), and phones download the whole log, so drop the ones a new line replaces.
+  // Never the row just inserted: seq has no AUTOINCREMENT, so deleting the top row would let
+  // its number be reused and clients that already passed it would miss the next event.
+  pruneStatus(e) {
+    const seq = this.sql.exec('SELECT seq FROM events WHERE id = ?', e.id).one().seq;
+    this.sql.exec(
+      "DELETE FROM events WHERE type = 'agent.status' AND actor = ? AND seq < ? AND ts <= ? AND IFNULL(json_extract(data, '$.project'), '') = ?",
+      e.actor, seq, e.ts, e.data.project || '',
+    );
+  }
+
   index(e) {
     const d = e.data;
     if (e.type === 'item.create') {
@@ -223,7 +236,7 @@ export class Room extends DurableObject {
     if (!this.env.NOTIFY_URL) return;
     const out = [];
     for (const e of events) {
-      if (e.actor === HUMAN) continue;
+      if (e.actor === HUMAN || e.type === 'agent.status') continue; // status lines never buzz the phone
       const d = e.data;
       const itemId = d.item_id || d.id;
       const it = this.sql.exec('SELECT * FROM items_idx WHERE id = ?', itemId).toArray()[0];

@@ -49,7 +49,10 @@ export class Graph {
     this.kick(0);
   }
 
-  /** nodes: {id, kind, title, closed, blocked, needsMe, depth, actor?}; edges: {source, target, type:'dep'|'wait', open} */
+  /**
+   * nodes: {id, kind, title, closed, blocked, needsMe, depth, goal?, ready?, who?, actor?}
+   * edges: {source, target, type:'dep'|'wait', open}
+   */
   setData(nodes, edges, selected) {
     const known = new Set(this.nodes.map((n) => n.id));
     const changed = nodes.length !== this.nodes.length || nodes.some((n) => !known.has(n.id)) || edges.length !== this.edges.length;
@@ -255,7 +258,9 @@ export class Graph {
     if (!this.tip) return;
     if (!n) return this.tip.classList.add('hidden');
     this.tip.classList.remove('hidden');
-    this.tip.textContent = n.actor ? `${n.title}: waiting on them for ${n.count} item${n.count === 1 ? '' : 's'}` : `${n.id} · ${n.title}`;
+    this.tip.textContent = n.actor
+      ? `${n.title}: waiting on them for ${n.count} item${n.count === 1 ? '' : 's'}`
+      : `${n.goal ? 'Plan goal' : n.id} · ${n.title}${n.ready ? ' · ready' : ''}${n.who?.length ? ' · ' + n.who.join(', ') : ''}`;
     this.tip.style.left = Math.min(pt.x + 14, this.w - 200) + 'px';
     this.tip.style.top = pt.y + 14 + 'px';
   }
@@ -337,11 +342,23 @@ export class Graph {
         ctx.beginPath(); ctx.arc(p.x, p.y, 21 + ph * 6, 0, Math.PI * 2); ctx.stroke();
         ctx.globalAlpha = dim ? 0.3 : 1;
       }
+      const r = n.goal ? 19 : 15;
       ctx.fillStyle = n.closed ? C.bg2 : C[n.kind];
       ctx.strokeStyle = n.closed ? C[n.kind] : C.bg;
       ctx.lineWidth = n.closed ? 2 : 2.5;
-      shape(ctx, n.kind, p.x, p.y, 15);
+      shape(ctx, n.kind, p.x, p.y, r);
       ctx.fill(); ctx.stroke();
+      if (n.goal) {
+        // a plan's goal: bigger, with a second outline
+        ctx.strokeStyle = C.text; ctx.lineWidth = 1.5;
+        shape(ctx, n.kind, p.x, p.y, r + 4);
+        ctx.stroke();
+      } else if (n.ready && !n.closed) {
+        // ready: nothing in its way and nobody has started it
+        ctx.strokeStyle = C.ok; ctx.lineWidth = 2;
+        shape(ctx, n.kind, p.x, p.y, 20);
+        ctx.stroke();
+      }
       if (n.blocked && !n.closed) {
         ctx.setLineDash([3, 3]);
         ctx.strokeStyle = C.danger;
@@ -355,23 +372,24 @@ export class Graph {
         ctx.beginPath(); ctx.moveTo(p.x - 6, p.y); ctx.lineTo(p.x - 1.5, p.y + 5); ctx.lineTo(p.x + 7, p.y - 5); ctx.stroke();
       } else {
         ctx.fillStyle = '#111';
-        ctx.font = '700 11px system-ui, sans-serif';
+        ctx.font = n.goal ? '700 15px system-ui, sans-serif' : '700 11px system-ui, sans-serif';
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-        ctx.fillText(n.id[0], p.x, p.y + 0.5);
+        ctx.fillText(n.goal ? '★' : n.id[0], p.x, p.y + 0.5);
       }
+      const lab = n.goal ? 6 : 0; // the goal is bigger: its ring and labels sit lower
       if (this.selected === n.id || this.hover === n) {
         ctx.strokeStyle = C.text; ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.arc(p.x, p.y, 24, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.arc(p.x, p.y, 24 + lab, 0, Math.PI * 2); ctx.stroke();
       }
       if (showLabels || this.selected === n.id || this.hover === n) {
         ctx.textAlign = 'center'; ctx.textBaseline = 'top';
         ctx.fillStyle = C.muted;
         ctx.font = '10px ui-monospace, Menlo, monospace';
-        ctx.fillText(n.id, p.x, p.y + 23);
+        ctx.fillText(n.goal ? `${n.id} · goal` : n.who?.length ? `${n.id} · ${n.who.join(',')}` : n.id, p.x, p.y + 23 + lab);
         ctx.fillStyle = C.text;
-        ctx.font = '12px system-ui, sans-serif';
+        ctx.font = n.goal ? '600 12px system-ui, sans-serif' : '12px system-ui, sans-serif';
         const full = this.selected === n.id || this.hover === n;
-        ctx.fillText(full ? n.title.slice(0, 60) : truncate(n.title, 24), p.x, p.y + 36);
+        ctx.fillText(full ? n.title.slice(0, 60) : truncate(n.title, 24), p.x, p.y + 36 + lab);
       }
     }
     ctx.globalAlpha = 1;

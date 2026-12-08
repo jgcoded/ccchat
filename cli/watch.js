@@ -133,7 +133,8 @@ export function resolveCommand(argv, { platform = process.platform, env = proces
  */
 export function needsAgent({ item }, agent) {
   if (!item.closed) return item.waiting_on.includes(agent);
-  return item.from === agent && item.resolved_by !== agent;
+  // an answer to what it opened, or a finished item in a plan it runs (time to hand out more)
+  return (item.from === agent || item.plan_owner === agent) && item.resolved_by !== agent;
 }
 
 /** Why `agent` counts as busy in `project` right now, or null. */
@@ -238,6 +239,7 @@ export class Watcher {
     try {
       this.start(key, lockFile, decision);
       this.note(agent, relevant, `⏰ woke ${agent}: no ${agent} session was open here, so ccchat watch started one (${mode === 'resume' ? 'resuming its last session' : 'new session'}) in ${repo.path}.`);
+      this.status(agent, project, 'working', { text: `Started by ccchat watch for ${itemIds.slice(0, 3).join(', ')}`, item_id: itemIds[0] });
     } catch (err) {
       releaseLock(lockFile);
       this.note(agent, relevant, `⚠️ couldn't wake ${agent}: ${err.message}`);
@@ -281,9 +283,28 @@ export class Watcher {
     child.on('exit', (code, signal) => {
       this.children.delete(key);
       releaseLock(lockFile, child.pid);
+      // The run's own hooks normally report what it does. If they didn't (none installed),
+      // the "working" line watch wrote is still the latest: close it. (After `watch --once`
+      // has returned, the database is closed and there is nobody to tell.)
+      try {
+        this.store._state = null;
+        const last = this.store.state().presence.find((p) => p.actor === d.agent && p.project === d.project);
+        if (last?.via === 'watch' && last.state === 'working') this.status(d.agent, d.project, 'idle');
+      } catch {}
       this.log(`${d.agent} in ${d.project}: run finished (${signal || 'exit ' + code}); log: ${logFile}`);
     });
     d.log = logFile;
+  }
+
+  /** The agent's status line (the phone's Agents view), written on its behalf. */
+  status(agent, project, state, data = {}) {
+    const clean = Object.fromEntries(Object.entries({ project, state, via: 'watch', ...data }).filter(([, v]) => v != null && v !== ''));
+    try {
+      this.store.insertEvents([makeEvent(agent, 'agent.status', clean)]);
+    } catch (err) {
+      this.log(`could not record ${agent}'s status: ${err.message}`);
+    }
+    this.syncSoon = true;
   }
 
   /** A bookkeeping line on each item, so the human sees on the phone that the agent was woken. */

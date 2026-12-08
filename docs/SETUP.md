@@ -112,9 +112,17 @@ to get these:
 Redeploy **before** anyone attaches a file over 1.5 MB. An older Worker refuses such a file,
 and syncing stops at it until the Worker is updated.
 
+A Worker deployed before agent status refuses status lines (`agent.status` events). The CLI
+notices, keeps those lines on your computer and syncs everything else, so nothing is held up.
+The phone shows the **Agents** tab and everyone's status only after a redeploy. Update the CLI
+on every computer that syncs too: a ccchat from before agent status can't read status lines and
+stops syncing when it pulls one. Newer versions keep event types they don't know and carry on.
+
 ## Waking agents (`ccchat watch`)
 
 The stop hook (`ccchat install-hooks`, see the README) wakes agents whose session is still open.
+A prompt hook, installed with it, marks a session busy as soon as you send it a prompt, so watch
+won't start a second run next to it.
 `ccchat watch` starts a headless run for agents with no session open in the repo where work
 arrived. It runs on the computer where the agents and repos are:
 

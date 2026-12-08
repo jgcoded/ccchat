@@ -25,6 +25,11 @@
 //          Exit 2 does NOT block here. After 8 consecutive blocks the CLI ends the turn anyway.
 //          Copilot also runs Stop hooks from a repo's .claude/settings.json, so a Claude hook
 //          has to recognise a Copilot payload and step aside (see detectCaller).
+//
+// The prompt hook (`ccchat hook prompt`) only reports "working" to ccchat when you send the
+// agent a prompt, so your phone shows who is busy. It prints nothing: Claude Code and Codex add
+// a prompt hook's stdout to the prompt. Events: Claude Code and Codex "UserPromptSubmit" (stdin
+// has session_id and cwd), Copilot CLI "userPromptSubmitted" (sessionId, timestamp, cwd).
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,6 +38,13 @@ import path from 'node:path';
 export const HOOK_AGENTS = ['claude', 'codex', 'copilot'];
 export const DEFAULT_WAIT_SECONDS = 600;
 export const HOOK_TIMEOUT_MARGIN = 60;
+export const PROMPT_HOOK_TIMEOUT = 15;
+export const HOOK_KINDS = ['stop', 'prompt'];
+const HOOK_EVENTS = {
+  stop: { claude: 'Stop', codex: 'Stop', copilot: 'agentStop' },
+  prompt: { claude: 'UserPromptSubmit', codex: 'UserPromptSubmit', copilot: 'userPromptSubmitted' },
+};
+export const hookEvent = (agent, kind = 'stop') => HOOK_EVENTS[kind][agent];
 
 const str = (v) => (typeof v === 'string' && v ? v : null);
 const bool = (v) => v === true || v === 'true';
@@ -104,8 +116,12 @@ export function parseHookInput(raw) {
 
 // ------------------------------------------------------------------ install
 
-export const hookCommand = (agent) => `ccchat hook stop --agent ${agent}`;
-const isOurCommand = (s) => typeof s === 'string' && /\bccchat(\.js|\.cmd|\.ps1)?["']?\s+hook\s+stop\b/.test(s);
+export const hookCommand = (agent, kind = 'stop') => `ccchat hook ${kind} --agent ${agent}`;
+const OUR_COMMAND = {
+  stop: /\bccchat(\.js|\.cmd|\.ps1)?["']?\s+hook\s+stop\b/,
+  prompt: /\bccchat(\.js|\.cmd|\.ps1)?["']?\s+hook\s+prompt\b/,
+};
+const isOurCommand = (s, kind = 'stop') => typeof s === 'string' && OUR_COMMAND[kind].test(s);
 
 /** Where each tool reads hooks from. `base` is the repo root (or home with global). */
 export function hookTargets(agent, { global = false, base = process.cwd(), env = process.env } = {}) {
@@ -122,9 +138,10 @@ export function hookTargets(agent, { global = false, base = process.cwd(), env =
 }
 
 /** The hook entry each tool expects. */
-export function hookEntry(agent, waitSeconds = DEFAULT_WAIT_SECONDS) {
-  const timeout = Number(waitSeconds) + HOOK_TIMEOUT_MARGIN;
-  const command = hookCommand(agent) + (Number(waitSeconds) !== DEFAULT_WAIT_SECONDS ? ` --timeout ${Number(waitSeconds)}` : '');
+export function hookEntry(agent, waitSeconds = DEFAULT_WAIT_SECONDS, kind = 'stop') {
+  const prompt = kind === 'prompt';
+  const timeout = prompt ? PROMPT_HOOK_TIMEOUT : Number(waitSeconds) + HOOK_TIMEOUT_MARGIN;
+  const command = hookCommand(agent, kind) + (!prompt && Number(waitSeconds) !== DEFAULT_WAIT_SECONDS ? ` --timeout ${Number(waitSeconds)}` : '');
   if (agent === 'copilot') return { type: 'command', bash: command, powershell: command, timeoutSec: timeout };
   return { type: 'command', command, timeout };
 }
@@ -132,13 +149,14 @@ export function hookEntry(agent, waitSeconds = DEFAULT_WAIT_SECONDS) {
 const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 /**
- * Merge our Stop hook into an existing config object. Never removes or reorders anything
- * that isn't ours. Returns { config, action: 'added' | 'updated' | 'unchanged' | 'removed' | 'absent' }.
+ * Merge our stop (or prompt) hook into an existing config object. Never removes or reorders
+ * anything that isn't ours. Returns { config, action: 'added' | 'updated' | 'unchanged' | 'removed' | 'absent' }.
  */
-export function mergeHookConfig(agent, existing, { waitSeconds = DEFAULT_WAIT_SECONDS, remove = false } = {}) {
+export function mergeHookConfig(agent, existing, { waitSeconds = DEFAULT_WAIT_SECONDS, remove = false, kind = 'stop' } = {}) {
   const config = structuredClone(existing && typeof existing === 'object' ? existing : {});
-  const entry = hookEntry(agent, waitSeconds);
-  const event = agent === 'copilot' ? 'agentStop' : 'Stop';
+  const entry = hookEntry(agent, waitSeconds, kind);
+  const event = hookEvent(agent, kind);
+  const ours = (s) => isOurCommand(s, kind);
   if (agent === 'copilot' && config.version === undefined && !remove) config.version = 1;
   if (config.hooks !== undefined && (typeof config.hooks !== 'object' || Array.isArray(config.hooks))) {
     throw new Error('"hooks" is not an object; not touching it');
@@ -153,9 +171,9 @@ export function mergeHookConfig(agent, existing, { waitSeconds = DEFAULT_WAIT_SE
   for (let gi = 0; gi < list.length && !found; gi++) {
     const g = list[gi];
     if (Array.isArray(g?.hooks)) {
-      const hi = g.hooks.findIndex((h) => commandsOf(h).some(isOurCommand));
+      const hi = g.hooks.findIndex((h) => commandsOf(h).some(ours));
       if (hi >= 0) found = { gi, hi };
-    } else if (commandsOf(g).some(isOurCommand)) found = { gi, hi: null };
+    } else if (commandsOf(g).some(ours)) found = { gi, hi: null };
   }
 
   if (remove) {
@@ -203,25 +221,25 @@ export function readJsonConfig(file) {
   }
 }
 
-/** Install (or remove) the hook for one agent. Writes only when something changed. */
-export function installHook(agent, { global = false, base, waitSeconds = DEFAULT_WAIT_SECONDS, remove = false, dryRun = false, env } = {}) {
+/** Install (or remove) one hook (stop or prompt) for one agent. Writes only when something changed. */
+export function installHook(agent, { global = false, base, waitSeconds = DEFAULT_WAIT_SECONDS, remove = false, dryRun = false, env, kind = 'stop' } = {}) {
   const file = hookTargets(agent, { global, base, env });
   const before = readJsonConfig(file);
-  const { config, action, event } = mergeHookConfig(agent, before, { waitSeconds, remove });
+  const { config, action, event } = mergeHookConfig(agent, before, { waitSeconds, remove, kind });
   if (action === 'removed' && agent === 'copilot' && !config.hooks) {
     // the whole file was ours
     if (!dryRun) fs.rmSync(file, { force: true });
-    return { agent, file, action, event, deletedFile: true };
+    return { agent, kind, file, action, event, deletedFile: true };
   }
   if ((action === 'added' || action === 'updated' || action === 'removed') && !dryRun) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
   }
-  return { agent, file, action, event, entry: hookEntry(agent, waitSeconds) };
+  return { agent, kind, file, action, event, entry: hookEntry(agent, waitSeconds, kind) };
 }
 
 /** Is the hook installed for this agent? Checks the repo file and the global one. */
-export function hookStatus(agent, { base, env } = {}) {
+export function hookStatus(agent, { base, env, kind = 'stop' } = {}) {
   const where = [];
   for (const global of [false, true]) {
     const file = hookTargets(agent, { global, base, env });
@@ -232,12 +250,11 @@ export function hookStatus(agent, { base, env } = {}) {
       where.push({ file, global, error: err.message });
       continue;
     }
-    const event = agent === 'copilot' ? 'agentStop' : 'Stop';
-    const list = cfg?.hooks?.[event];
+    const list = cfg?.hooks?.[hookEvent(agent, kind)];
     if (!Array.isArray(list)) continue;
     for (const g of list) {
       const handlers = Array.isArray(g?.hooks) ? g.hooks : [g];
-      const h = handlers.find((x) => [x?.command, x?.bash, x?.powershell].some(isOurCommand));
+      const h = handlers.find((x) => [x?.command, x?.bash, x?.powershell].some((s) => isOurCommand(s, kind)));
       if (h) where.push({ file, global, timeout: h.timeout ?? h.timeoutSec ?? null });
     }
   }

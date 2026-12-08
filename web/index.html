@@ -28,6 +28,7 @@
   <main class="app">
     <section class="pane list" aria-label="Items">
       <div class="tools">
+        <div class="astrip" id="agentStrip" aria-label="Agent status"></div>
         <input id="search" class="search" type="search" placeholder="Search titles, ids, messages…" autocomplete="off">
         <div class="chips" id="kindChips"></div>
       </div>
@@ -36,10 +37,11 @@
 
     <section class="pane thread" aria-label="Conversation" id="thread"></section>
 
-    <section class="pane side" aria-label="Graph and tasks">
+    <section class="pane side" aria-label="Graph, tasks and agents">
       <div class="sidetabs">
         <button class="tab" data-side="graph" type="button">Graph</button>
         <button class="tab" data-side="tasks" type="button">Tasks</button>
+        <button class="tab" data-side="agents" type="button">Agents</button>
       </div>
       <div id="graphPane" class="graphwrap">
         <canvas id="graph"></canvas>
@@ -47,6 +49,7 @@
           <button class="btn small" id="gFit" type="button">Fit</button>
           <button class="btn small" id="gClosed" type="button">Show done</button>
           <button class="btn small" id="gPeople" type="button">Show people</button>
+          <select class="btn small hidden" id="gPlan" aria-label="Show one plan"></select>
         </div>
         <div class="legend">
           <span><i style="background:var(--k-question);border-radius:50%"></i>question</span>
@@ -56,6 +59,8 @@
           <span><i style="background:var(--k-note);border-radius:50%"></i>note</span>
           <span>→ unblocks</span>
           <span><i style="border:2px solid var(--accent);background:none;border-radius:50%"></i>needs you</span>
+          <span><i style="border:2px solid var(--ok);background:none;border-radius:3px"></i>ready</span>
+          <span><i style="border:2px solid var(--text);background:var(--k-task);border-radius:3px;width:11px;height:11px"></i>plan goal</span>
         </div>
         <div class="tip hidden" id="gTip"></div>
       </div>
@@ -63,6 +68,7 @@
         <div class="boardtools" id="boardTools"></div>
         <div class="board" id="board"></div>
       </div>
+      <div id="agentsPane" class="agents hidden"></div>
     </section>
   </main>
 
@@ -70,6 +76,7 @@
     <button data-view="inbox" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 13h4l2 3h4l2-3h4M5 5h14l1 8v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5z"/></svg>Inbox<span class="badge hidden" id="tabBadge"></span></button>
     <button data-view="thread" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H9l-5 4z"/></svg>Chat</button>
     <button data-view="tasks" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></svg>Tasks</button>
+    <button data-view="agents" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="7" width="14" height="11" rx="3"/><path d="M12 4v3M9 12h.01M15 12h.01M9.5 15.5h5M3 11v3M21 11v3"/></svg>Agents<span class="sdot hidden" id="tabAgentDot"></span></button>
     <button data-view="graph" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8 8.5 11 16M16.5 8 13 16M8.5 7h7"/></svg>Graph</button>
   </nav>
 

@@ -22,7 +22,12 @@ export const STATUSES = ['open', 'in_progress', 'resolved', 'cancelled'];
 export const CLOSED = new Set(['resolved', 'cancelled']);
 export const PRIORITIES = ['low', 'normal', 'high', 'urgent'];
 export const PRIORITY_RANK = { low: 0, normal: 1, high: 2, urgent: 3 };
-export const EVENT_TYPES = ['item.create', 'item.update', 'message.add', 'edge.add', 'edge.remove', 'attachment.add'];
+export const EVENT_TYPES = ['item.create', 'item.update', 'message.add', 'edge.add', 'edge.remove', 'attachment.add', 'agent.status'];
+// What an agent session is doing right now (see agent.status below and agentStatus()).
+//   working    busy on a turn: you prompted it, its stop hook woke it, or it said so (`ccchat status`)
+//   listening  its turn ended and its stop hook is holding the session open: a reply reaches it at once
+//   idle       its turn ended and nothing is listening (`ccchat watch` can still start a run)
+export const AGENT_STATES = ['working', 'listening', 'idle'];
 const UPDATABLE = ['title', 'body', 'to', 'priority', 'status', 'resolution', 'chosen_option', 'options', 'tags', 'project', 'blocking'];
 
 export const LIMITS = {
@@ -30,6 +35,7 @@ export const LIMITS = {
   body: 100_000,
   attachment: 8_000_000, // bytes; the Worker stores anything over 1.5 MB in chunks (DO values max out at 2 MB)
   options: 12,
+  status: 500,
 };
 
 // ---------------------------------------------------------------- mentions
@@ -50,6 +56,22 @@ export function parseMentions(text, actors = DEFAULT_ACTORS) {
   }
   return out;
 }
+
+// ---------------------------------------------------------------- plans
+//
+// A plan is the orchestrating agent's map of the work: a goal task tagged "plan" (its body is the
+// plan itself), and member items tagged "plan:<goal id>" (plus "key:<name>", the stable name
+// `ccchat plan apply` uses to find them again). The goal depends on the members nothing else in
+// the plan depends on, so the graph flows into it, and it unblocks once the work is done. The
+// goal's author owns the plan: they hear when a member is added, started or finished.
+
+export const PLAN_TAG = 'plan';
+const tagValue = (tags, prefix) => {
+  const t = (tags || []).find((x) => typeof x === 'string' && x.startsWith(prefix));
+  return t ? t.slice(prefix.length) : null;
+};
+export const planTags = (rootId, key) => [`plan:${rootId}`, ...(key ? [`key:${key}`] : [])];
+export const withoutPlanTags = (tags) => (tags || []).filter((t) => !/^(plan:|key:)/.test(t));
 
 // ---------------------------------------------------------------- ids
 
@@ -126,6 +148,15 @@ export function validateEvent(e) {
       if (!isStr(d.id, 32) || !isStr(d.item_id, 32) || !isStr(d.name, 255)) return 'attachment id, item_id, name required';
       if (!Number.isFinite(d.size) || d.size > LIMITS.attachment) return 'attachment too large';
       return null;
+    case 'agent.status':
+      if (!AGENT_STATES.includes(d.state)) return `state must be one of ${AGENT_STATES.join(', ')}`;
+      if (d.text != null && !isStr(d.text, LIMITS.status)) return `status text too long (max ${LIMITS.status} chars)`;
+      if (d.project != null && !isStr(d.project, 200)) return 'project too long';
+      if (d.item_id != null && !isStr(d.item_id, 32)) return 'bad item_id';
+      if (d.session_id != null && !isStr(d.session_id, 200)) return 'bad session_id';
+      if (d.via != null && !isStr(d.via, 40)) return 'bad via';
+      if (d.until != null && !Number.isFinite(d.until)) return 'until must be a number';
+      return null;
   }
   return null;
 }
@@ -145,6 +176,8 @@ function emptyState() {
     actors: new Set(DEFAULT_ACTORS),
     projects: new Set(),
     orphans: [], // updates that arrived before their item (clock skew)
+    presence: new Map(), // "actor|project" -> latest agent.status
+    lastSeen: new Map(), // actor -> ts of their latest event
     eventCount: 0,
     lastTs: 0,
   };
@@ -155,6 +188,7 @@ function applyEvent(s, e) {
   s.eventCount++;
   s.lastTs = Math.max(s.lastTs, e.ts);
   s.actors.add(e.actor);
+  s.lastSeen.set(e.actor, Math.max(s.lastSeen.get(e.actor) || 0, e.ts));
   switch (e.type) {
     case 'item.create': {
       if (s.items.has(d.id)) return;
@@ -265,6 +299,23 @@ function applyEvent(s, e) {
       item.attachments.push(a);
       return;
     }
+    case 'agent.status': {
+      // One line per agent and repo; the newest wins. Each event stands on its own, so older
+      // ones can be pruned from the log without changing the result.
+      const project = d.project || '';
+      s.presence.set(`${e.actor}|${project}`, {
+        actor: e.actor,
+        project,
+        state: d.state,
+        text: d.text || '',
+        item_id: d.item_id || null,
+        session_id: d.session_id || null,
+        via: d.via || null,
+        until: d.until ?? null,
+        ts: e.ts,
+      });
+      return;
+    }
   }
 }
 
@@ -332,6 +383,15 @@ function derive(s) {
     item.is_blocked = item.blocked_by.length > 0 && !CLOSED.has(item.status);
     item.closed = CLOSED.has(item.status);
     item.waiting_on = computeWaitingOn(item, actors, item.is_blocked);
+    item.is_plan = item.tags.includes(PLAN_TAG);
+    item.plan_key = tagValue(item.tags, 'key:');
+    // a task nobody has started and nothing holds up: the next thing someone can pick up
+    item.ready = item.kind === 'task' && !item.is_plan && item.status === 'open' && !item.is_blocked;
+  }
+  for (const item of s.items.values()) {
+    const root = s.items.get(tagValue(item.tags, 'plan:'));
+    item.plan = root && root.is_plan && root !== item ? root.id : null;
+    item.plan_owner = item.plan ? root.from : null;
   }
   // Impact: how many open items (transitively) wait on this one.
   // Depth: longest chain of dependencies beneath this item (for graph layout).
@@ -367,6 +427,8 @@ function derive(s) {
     edges: [...s.edges.values()].filter((e) => s.items.has(e.from) && s.items.has(e.to)),
     actors,
     projects: [...s.projects].sort(),
+    presence: [...s.presence.values()],
+    lastSeen: s.lastSeen,
     eventCount: s.eventCount,
     lastTs: s.lastTs,
   };
@@ -426,4 +488,136 @@ export function statusLabel(item) {
   if (item.is_blocked) return 'Blocked';
   if (item.status === 'in_progress') return 'In progress';
   return 'Open';
+}
+
+// ---------------------------------------------------------------- agent status
+
+export const AGENT_STATE_LABELS = { working: 'Working', listening: 'Listening', idle: 'Idle', unknown: 'No status yet' };
+const STATE_RANK = { working: 3, listening: 2, idle: 1, unknown: 0 };
+const DID = { question: 'answered', decision: 'decided', blocker: 'unblocked', task: 'finished', note: 'acknowledged' };
+/** A "working" status with no news from the agent for this long gets a question mark. */
+export const STALE_MS = 2 * 3600_000;
+
+/** Every agent worth a row: the known three plus anyone else who shows up (never the human). */
+export function agentNames(state) {
+  return [...new Set([...AGENTS, ...state.actors])].filter((a) => a !== HUMAN && a !== 'all' && a !== 'agents');
+}
+
+/** A "listening" status lapses into "idle" once its stop hook has given up waiting. */
+function liveSession(p, now) {
+  if (p.state === 'listening' && p.until && now > p.until) return { ...p, state: 'idle', since: p.until };
+  return { ...p, since: p.ts };
+}
+
+/**
+ * What `actor` is up to, from its status lines and the items it is on.
+ *   state/since/text  its liveliest session (working > listening > idle), or 'unknown'
+ *   sessions          one per repo it reported from, liveliest first
+ *   elsewhere         the same for other repos, when `project` narrows the view
+ *   focus             the item its status names, else its most recently touched in-progress item
+ *   doing             in-progress items it owns (any kind; a task's owners are its `to`)
+ *   next              open tasks it owns that nobody has started, ready ones first
+ *   asked             open questions/decisions/blockers waiting on it
+ *   needsYou          open items it opened or last spoke on that wait on the human
+ *   recent            its latest actions: opened, replied on, answered/decided/finished…
+ */
+export function agentStatus(state, actor, { project = '*', now = Date.now(), recentLimit = 5 } = {}) {
+  const here = (p) => project === '*' || p === project;
+  const liveliest = (a, b) => STATE_RANK[b.state] - STATE_RANK[a.state] || b.ts - a.ts;
+  const mine = state.presence.filter((p) => p.actor === actor).map((p) => liveSession(p, now));
+  const sessions = mine.filter((p) => here(p.project) || !p.project).sort(liveliest);
+  const elsewhere = mine.filter((p) => !(here(p.project) || !p.project)).sort(liveliest);
+  const items = [...state.items.values()].filter((i) => here(i.project));
+  const owns = (i) => ownersOf(i, state.actors).includes(actor);
+  const open = items.filter((i) => !i.closed);
+  const doing = open.filter((i) => i.status === 'in_progress' && owns(i)).sort((a, b) => b.updated_at - a.updated_at);
+  // (a plan's goal is under `leads`, not here; what can start now comes first)
+  const next = open.filter((i) => i.kind === 'task' && !i.is_plan && i.status !== 'in_progress' && owns(i))
+    .sort((a, b) => a.is_blocked - b.is_blocked || byImpact(a, b));
+  const asked = open.filter((i) => i.kind !== 'task' && i.status !== 'in_progress' && i.waiting_on.includes(actor)).sort(byImpact);
+  const needsYou = open.filter((i) => i.waiting_on.includes(HUMAN) && (i.from === actor || i.last_speaker === actor)).sort(byImpact);
+  const recent = [];
+  for (const i of items) {
+    if (i.from === actor) recent.push({ ts: i.created_at, what: 'opened', item: i });
+    if (i.resolved_by === actor && i.resolved_at) recent.push({ ts: i.resolved_at, what: i.status === 'cancelled' ? 'cancelled' : DID[i.kind], item: i });
+    for (const m of i.messages) if (m.author === actor && !m.system) recent.push({ ts: m.ts, what: 'replied on', item: i, body: m.body });
+  }
+  recent.sort((a, b) => b.ts - a.ts).splice(recentLimit);
+  const top = sessions[0] || null;
+  const lastSeen = state.lastSeen.get(actor) || 0;
+  const focusId = (top?.state === 'working' && top.item_id) || doing[0]?.id || null;
+  return {
+    actor,
+    state: top ? top.state : 'unknown',
+    since: top ? top.since : null,
+    text: top?.text || '',
+    project: top?.project || null,
+    via: top?.via || null,
+    focus: (focusId && state.items.get(focusId)) || null,
+    stale: top?.state === 'working' && now - Math.max(top.ts, lastSeen) > STALE_MS,
+    lastSeen,
+    sessions,
+    elsewhere,
+    doing,
+    next,
+    asked,
+    needsYou,
+    recent,
+    leads: plansOf(state, { project, owner: actor }),
+  };
+}
+
+/** Who does an item: its `to` (expanded), or its author when nobody was named. */
+export function ownersOf(item, actors = DEFAULT_ACTORS) {
+  const to = expandTo(item.to, null, actors);
+  return to.length ? to : [item.from];
+}
+
+/** Open plans, most recently active first; only `owner`'s when given. */
+export function plansOf(state, { project = '*', owner } = {}) {
+  return [...state.items.values()]
+    .filter((i) => i.is_plan && !i.closed && (project === '*' || i.project === project) && (!owner || i.from === owner))
+    .sort((a, b) => b.last_activity - a.last_activity);
+}
+
+/**
+ * Where a plan stands: for `ccchat plan show`, its owner's inbox, and the plan panel.
+ *   members   its items (not the goal)          done/total  resolved vs not cancelled
+ *   handOut   ready tasks the owner still holds: theirs to give to someone
+ *   queued    ready tasks someone else owns and hasn't started
+ *   doing     in progress
+ *   needsYou  open items waiting on the human: what holds the plan up, by impact
+ *   blocked   other open items waiting on unfinished work
+ *   free      agents (that have shown up) with nothing to do in the plan's repo: no task there
+ *             that is started or ready (only blocked ones, or none)
+ */
+export function planStatus(state, rootId) {
+  const root = state.items.get(rootId);
+  if (!root || !root.is_plan) return null;
+  const lead = root.from;
+  const owners = (i) => ownersOf(i, state.actors);
+  const members = [...state.items.values()].filter((i) => i.plan === root.id);
+  const open = members.filter((i) => !i.closed).sort(byImpact);
+  const ready = open.filter((i) => i.ready);
+  const doing = open.filter((i) => i.status === 'in_progress');
+  const needsYou = open.filter((i) => !i.ready && i.status !== 'in_progress' && i.waiting_on.includes(HUMAN));
+  // Busy = has a task here it could be doing now (started, or ready). Only blocked ones = free.
+  const busy = new Set(
+    [...state.items.values()].filter((i) => !i.closed && i.kind === 'task' && !i.is_plan && !i.is_blocked && i.project === root.project).flatMap(owners),
+  );
+  return {
+    root,
+    lead,
+    members,
+    total: members.filter((i) => i.status !== 'cancelled').length,
+    done: members.filter((i) => i.status === 'resolved').length,
+    open,
+    ready,
+    handOut: ready.filter((i) => owners(i).includes(lead)),
+    queued: ready.filter((i) => !owners(i).includes(lead)),
+    doing,
+    needsYou,
+    blocked: open.filter((i) => i.is_blocked && !needsYou.includes(i)),
+    free: agentNames(state).filter((a) => a !== lead && !busy.has(a) && state.lastSeen.has(a)),
+  };
 }
