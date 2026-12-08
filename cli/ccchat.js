@@ -640,6 +640,8 @@ commands.wait = async (ctx, id) => {
   const interval = Math.max(1, Number(ctx.flags.interval ?? (ctx.cfg.remote ? 5 : 2))) * 1000;
   const forInbox = ctx.flags.inbox || !id;
   await maybeSync(ctx);
+  const start = ctx.store.maxRowid(); // before the state, so the state covers everything up to it
+  ctx.store._state = null;
   let state = ctx.store.state();
   const item = forInbox ? null : getItem(state, id);
   if (!ctx.flags.json && !ctx.flags.quiet) {
@@ -654,12 +656,13 @@ commands.wait = async (ctx, id) => {
     const activity = await waitForActivity(ctx, actor, project, { timeoutMs: timeout, pollMs: interval });
     return activity ? commands.inbox(ctx) : timedOut();
   }
-  const start = ctx.store.maxRowid();
+  let upTo = start;
   const deadline = Date.now() + timeout;
   for (;;) {
     const it = state.items.get(item.id);
     const fresh = relevantEvents(ctx.store, state, actor, start).find((a) => a.item.id === item.id);
     if (it.closed || fresh) {
+      markItemRead(ctx, actor, it, state, upTo);
       if (ctx.flags.json) return print(ctx, { done: it.closed, item: itemJson(it), events: fresh?.events || [] });
       const out = [`${bold(it.id)} ${it.title} → ${statusColor(it)}`];
       for (const e of fresh?.events || []) out.push(indent(describeEvent(e, state), '  '));
@@ -670,10 +673,21 @@ commands.wait = async (ctx, id) => {
     if (Date.now() >= deadline) return timedOut();
     await sleep(interval);
     await maybeSync(ctx);
+    upTo = ctx.store.maxRowid(); // read before the state, so the state covers everything up to it
     ctx.store._state = null;
     state = ctx.store.state();
   }
 };
+
+/**
+ * `wait ID` just showed the agent this item's news. Count it as read (so the stop hook won't
+ * wake the agent for it again), but only when nothing else for the agent in that repo is
+ * unread: one cursor can't skip other items' news without hiding it.
+ */
+function markItemRead(ctx, actor, item, state, upTo) {
+  const unread = relevantEvents(ctx.store, state, actor, ctx.store.getCursor(actor, item.project), { project: item.project, upTo });
+  if (unread.every((a) => a.item.id === item.id)) ctx.store.setCursor(actor, upTo, item.project);
+}
 
 // ------------------------------------------------------------------ stop hook
 

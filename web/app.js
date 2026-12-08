@@ -7,6 +7,7 @@ import { Graph } from './graph.js';
 
 // ------------------------------------------------------------------ state
 
+const REPLY_PLACEHOLDER = 'Reply… (markdown, @codex to send it to just codex, ⌘/Ctrl+Enter to send)';
 const $ = (s, el = document) => el.querySelector(s);
 const S = {
   events: [],
@@ -17,6 +18,7 @@ const S = {
   kind: '',
   q: '',
   selected: null,
+  ownAnswer: null, // id of the decision you are writing your own answer for
   side: localStorage.getItem('side') || 'graph',
   showClosed: false,
   showPeople: false,
@@ -298,7 +300,7 @@ function ensureThreadShell() {
   <div class="composer" id="tComposer">
     <div class="pending-files" id="pendingFiles"></div>
     <div class="mention-row" id="mentionRow"></div>
-    <textarea id="reply" rows="1" placeholder="Reply… (markdown, @codex to send it to just codex, ⌘/Ctrl+Enter to send)"></textarea>
+    <textarea id="reply" rows="1" placeholder="${REPLY_PLACEHOLDER}"></textarea>
     <div class="row">
       <button class="btn small" type="button" id="attachBtn" title="Attach files">📎</button>
       <input type="file" id="fileInput" multiple hidden>
@@ -382,7 +384,13 @@ function renderThread() {
   const bodyFiles = i.attachments.filter((a) => !a.message_id || !st.messages.has(a.message_id));
   parts.push(bubble(i.from, i.created_at, i.body || '*(no details)*', bodyFiles, true, i.kind));
   if (i.options.length) {
-    parts.push(`<div class="options"><div class="lbl">${i.closed ? 'Options' : 'Choose an option'}</div>${i.options.map((o, n) => `<button class="opt${i.chosen_option === o ? ' chosen' : ''}" data-opt="${n}" type="button" ${i.closed ? 'disabled' : ''}><span class="n">${n + 1}</span><span>${esc(o)}</span></button>`).join('')}${!i.closed ? '<div class="muted" style="font-size:12px">Anything typed in the reply box is added as your reasoning.</div>' : ''}</div>`);
+    const own = !i.closed && S.ownAnswer === i.id;
+    const custom = i.closed && i.status === 'resolved' && !i.options.includes(i.chosen_option) && i.resolution;
+    parts.push(`<div class="options"><div class="lbl">${i.closed ? 'Options' : 'Choose an option'}</div>${i.options.map((o, n) => `<button class="opt${i.chosen_option === o ? ' chosen' : ''}" data-opt="${n}" type="button" ${i.closed ? 'disabled' : ''}><span class="n">${n + 1}</span><span>${esc(o)}</span></button>`).join('')}${
+      !i.closed
+        ? `<button class="opt own${own ? ' active' : ''}" data-own type="button" aria-pressed="${own}"><span class="n">✎</span><span>${own ? 'Type your decision below, then tap <b>Decide</b>' : 'Something else: write your own answer'}</span></button>`
+        : custom ? `<button class="opt own chosen" type="button" disabled><span class="n">✎</span><span>${esc(i.resolution)}</span></button>` : ''
+    }${!i.closed && !own ? '<div class="muted" style="font-size:12px">Anything typed in the reply box is added as your reasoning.</div>' : ''}</div>`);
   }
   const timeline = [
     ...i.messages.map((m) => ({
@@ -416,6 +424,10 @@ function renderThread() {
     lastThread = i.id;
   }
   renderMentionRow();
+  // "Something else" on a decision: what you type is the decision, and sending it decides
+  const own = !i.closed && S.ownAnswer === i.id;
+  $('#reply').placeholder = own ? 'Type your decision… (sending it marks the decision decided)' : REPLY_PLACEHOLDER;
+  $('#send').textContent = own ? 'Decide' : 'Send';
   $('#sendResolve').textContent = i.closed ? '' : `Send & ${k.verb.toLowerCase()}`;
   $('#sendResolve').classList.toggle('hidden', i.closed || i.options.length > 0);
   $('#waitingNote').innerHTML = i.closed ? '' : i.waiting_on.length ? `waiting on ${i.waiting_on.map((a) => av(a)).join('')}` : '';
@@ -622,6 +634,14 @@ async function sendReply(resolve) {
   if (!i) return;
   const ta = $('#reply');
   const body = ta.value.trim();
+  const own = !i.closed && S.ownAnswer === i.id;
+  if (own) {
+    if (!body) {
+      toast('Type your decision first');
+      return ta.focus();
+    }
+    resolve = true;
+  }
   if (!body && !S.pendingFiles.length && !resolve) return;
   const btns = [$('#send'), $('#sendResolve')];
   btns.forEach((b) => (b.disabled = true));
@@ -630,8 +650,11 @@ async function sendReply(resolve) {
     const mid = newMessageId();
     const files = await uploadFiles(i.id, mid, S.pendingFiles, ts);
     const evs = [];
-    if (body || files.length) evs.push(makeEvent(HUMAN, 'message.add', { id: mid, item_id: i.id, body, attachments: files.map((e) => e.data.id) }, ts), ...files);
-    if (resolve) evs.push(makeEvent(HUMAN, 'item.update', { id: i.id, set: { status: 'resolved', resolution: body || KINDS[i.kind].done } }, ts + 50));
+    // Your own decision is recorded once, as the resolution; files still go in a message.
+    if ((body && !own) || files.length) evs.push(makeEvent(HUMAN, 'message.add', { id: mid, item_id: i.id, body: own ? '' : body, attachments: files.map((e) => e.data.id) }, ts), ...files);
+    if (own) evs.push(makeEvent(HUMAN, 'item.update', { id: i.id, set: { status: 'resolved', chosen_option: null, resolution: body } }, ts + 50));
+    else if (resolve) evs.push(makeEvent(HUMAN, 'item.update', { id: i.id, set: { status: 'resolved', resolution: body || KINDS[i.kind].done } }, ts + 50));
+    if (own) S.ownAnswer = null;
     ta.value = '';
     ta.style.height = '';
     S.drafts.delete(i.id);
@@ -733,6 +756,12 @@ document.addEventListener('click', async (e) => {
   const i = S.st.items.get(S.selected);
   const a = t.closest('[data-act]');
   if (a) return act(a.dataset.act, i);
+  if (t.closest('[data-own]') && i) {
+    S.ownAnswer = S.ownAnswer === i.id ? null : i.id;
+    render();
+    if (S.ownAnswer) $('#reply').focus();
+    return;
+  }
   const opt = t.closest('[data-opt]');
   if (opt && i) return chooseOption(i, Number(opt.dataset.opt));
   const of = t.closest('[data-open-file]');

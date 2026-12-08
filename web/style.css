@@ -223,6 +223,8 @@ header.top {
 .opt:hover { border-color: var(--k-decision); }
 .opt .n { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; background: var(--bg3); font-size: 12px; font-weight: 700; flex: none; }
 .opt.chosen { border-color: var(--ok); } .opt.chosen .n { background: var(--ok); color: #111; }
+.opt.own { border-style: dashed; }
+.opt.own.active { border-style: solid; border-color: var(--k-decision); } .opt.own.active .n { background: var(--k-decision); color: #111; }
 .composer { border-top: 1px solid var(--line); padding: 10px 12px; padding-bottom: max(10px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 8px; background: var(--bg); }
 .composer textarea { width: 100%; resize: none; min-height: 40px; max-height: 40vh; background: var(--bg2); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; }
 .composer textarea:focus, .search:focus, .field :is(input, textarea, select):focus { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: -1px; }

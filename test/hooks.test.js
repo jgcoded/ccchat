@@ -210,6 +210,31 @@ test('hook: an @mention from another agent wakes just that agent', async () => {
   assert.match(c.json.reason, /yes, since v2/);
 });
 
+test('hook: an answer the agent already saw with `wait ID` does not wake it again', async () => {
+  const home = path.join(tmp, 'h-waited');
+  const repo = gitRepo(path.join(tmp, 'waited-repo'));
+  const f = fixtures(repo, 'sess-w').claude;
+  const q = (await ccJson(home, ['question', 'Deploy now?', '--as', 'claude', '--to', 'me'], repo)).item.id;
+  const waiting = cc(home, ['wait', q, '--as', 'claude', '--timeout', '20', '--interval', '1'], repo);
+  await new Promise((r) => setTimeout(r, 1500));
+  await cc(home, ['resolve', q, '-m', "I'll deploy it myself", '--as', 'me'], repo);
+  assert.match(await waiting, /deploy it myself/);
+  const r = await hook(home, 'claude', f, ['--timeout', '1']);
+  assert.deepEqual(r.json, {}, `woke again for what wait already showed: ${r.json?.reason}`);
+
+  // but waiting on one item never swallows unread news on another
+  const q2 = (await ccJson(home, ['question', 'Push main?', '--as', 'claude', '--to', 'me'], repo)).item.id;
+  const q3 = (await ccJson(home, ['question', 'Which port?', '--as', 'claude', '--to', 'me'], repo)).item.id;
+  await cc(home, ['reply', q3, '-m', 'use 8080', '--as', 'me'], repo);
+  const waiting2 = cc(home, ['wait', q2, '--as', 'claude', '--timeout', '20', '--interval', '1'], repo);
+  await new Promise((r) => setTimeout(r, 1500));
+  await cc(home, ['resolve', q2, '-m', 'push it', '--as', 'me'], repo);
+  assert.match(await waiting2, /push it/);
+  const r2 = await hook(home, 'claude', f, ['--timeout', '5']);
+  assert.equal(r2.json.decision, 'block', r2.err);
+  assert.match(r2.json.reason, /use 8080/);
+});
+
 test('hook: the Claude hook steps aside for a Copilot payload; CCCHAT_HOOK=0 disables it; bad input is safe', async () => {
   const home = path.join(tmp, 'h-misc');
   const repo = gitRepo(path.join(tmp, 'misc-repo'));
