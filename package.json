@@ -1,0 +1,24 @@
+{
+  "name": "ccchat",
+  "version": "0.1.0",
+  "description": "A shared chat room, decision tracker and dependency graph for you and your coding agents (Claude, Codex, Copilot), synced to a Cloudflare Worker you can answer from your phone.",
+  "type": "module",
+  "bin": {
+    "ccchat": "bin/ccchat.js"
+  },
+  "files": [
+    "bin",
+    "cli",
+    "web",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "serve": "node bin/ccchat.js serve",
+    "deploy": "cd worker && npx wrangler deploy"
+  },
+  "license": "MIT"
+}

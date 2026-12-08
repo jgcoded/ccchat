@@ -1,0 +1,769 @@
+import {
+  KINDS, HUMAN, AGENTS, CLOSED, PRIORITIES, buildState, makeEvent, newItemId, newMessageId, newAttachmentId,
+  byImpact, age, statusLabel, expandTo,
+} from './model.js';
+import { markdown, esc } from './md.js';
+import { Graph } from './graph.js';
+
+// ------------------------------------------------------------------ state
+
+const $ = (s, el = document) => el.querySelector(s);
+const S = {
+  events: [],
+  ids: new Set(),
+  seq: 0,
+  st: buildState([]),
+  project: localStorage.getItem('project') || '*',
+  kind: '',
+  q: '',
+  selected: null,
+  side: localStorage.getItem('side') || 'graph',
+  showClosed: false,
+  showPeople: false,
+  showDone: false,
+  boardWho: '',
+  boardAllKinds: localStorage.getItem('boardAllKinds') === '1',
+  token: localStorage.getItem('token') || '',
+  me: null,
+  drafts: new Map(),
+  pendingFiles: [],
+  editing: false,
+  files: new Map(), // attachment id -> {url, text, mime}
+  seen: JSON.parse(localStorage.getItem('seen') || '{}'),
+};
+
+// ------------------------------------------------------------------ api
+
+async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (S.token) headers.authorization = `Bearer ${S.token}`;
+  if (opts.json !== undefined) headers['content-type'] = 'application/json';
+  const res = await fetch(path, { ...opts, headers, body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body, credentials: 'same-origin' });
+  if (res.status === 401 || res.status === 403) {
+    await askToken();
+    return api(path, opts);
+  }
+  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+  return opts.raw ? res : res.json();
+}
+
+let tokenPromise = null;
+function askToken() {
+  tokenPromise ||= new Promise((resolve) => {
+    const dlg = $('#tokenDlg');
+    dlg.showModal();
+    $('#tokenForm').onsubmit = () => {
+      S.token = $('#tokenForm').token.value.trim();
+      localStorage.setItem('token', S.token);
+      tokenPromise = null;
+      resolve();
+    };
+  });
+  return tokenPromise;
+}
+
+function addEvents(evs) {
+  let n = 0;
+  for (const e of evs) {
+    if (S.ids.has(e.id)) continue;
+    S.ids.add(e.id);
+    S.events.push(e);
+    n++;
+  }
+  if (n) S.st = buildState(S.events);
+  return n;
+}
+
+let pulling = null;
+async function pull() {
+  if (pulling) return pulling;
+  pulling = (async () => {
+    try {
+      for (;;) {
+        const r = await api(`/api/events?since=${S.seq}&limit=2000`);
+        const n = addEvents(r.events);
+        S.seq = Math.max(S.seq, r.last_seq);
+        if (n) render();
+        if (r.events.length < 2000) break;
+      }
+      setConn(ws && ws.readyState === 1 ? 'live' : 'poll');
+    } catch (err) {
+      setConn('down', err.message);
+    } finally {
+      pulling = null;
+    }
+  })();
+  return pulling;
+}
+
+async function post(events) {
+  addEvents(events); // optimistic
+  render();
+  try {
+    await api('/api/events', { method: 'POST', json: { events } });
+    pull();
+  } catch (err) {
+    for (const e of events) S.ids.delete(e.id);
+    S.events = S.events.filter((e) => !events.includes(e));
+    S.st = buildState(S.events);
+    render();
+    toast(`Not sent: ${err.message}`, true);
+    throw err;
+  }
+}
+
+async function uploadFiles(itemId, messageId, files, ts) {
+  const evs = [];
+  let i = 0;
+  for (const f of files) {
+    if (f.size > 1_500_000) throw new Error(`${f.name} is larger than 1.5 MB`);
+    const id = newAttachmentId();
+    const mime = f.type || 'application/octet-stream';
+    const q = new URLSearchParams({ item_id: itemId, name: f.name, mime });
+    await api(`/api/attachments/${id}?${q}`, { method: 'PUT', body: f });
+    evs.push(makeEvent(HUMAN, 'attachment.add', { id, item_id: itemId, message_id: messageId, name: f.name, mime, size: f.size }, ts + ++i));
+  }
+  return evs;
+}
+
+let ws = null;
+let wsRetry = 1000;
+function connectLive() {
+  if (S.me?.mode !== 'cloud') return; // local server: polling is plenty
+  try {
+    ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws${S.token ? `?token=${encodeURIComponent(S.token)}` : ''}`);
+  } catch {
+    return;
+  }
+  ws.onopen = () => { wsRetry = 1000; setConn('live'); pull(); };
+  ws.onmessage = (m) => { if (m.data !== 'pong') pull(); };
+  ws.onclose = () => {
+    setConn('poll');
+    setTimeout(connectLive, (wsRetry = Math.min(wsRetry * 2, 30000)));
+  };
+}
+setInterval(() => { if (!document.hidden) pull(); }, 30000);
+setInterval(() => { if (!document.hidden && !(ws && ws.readyState === 1)) pull(); }, 3000);
+setInterval(() => { if (ws && ws.readyState === 1) ws.send('ping'); }, 25000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pull(); });
+
+function setConn(state, msg) {
+  const el = $('#conn');
+  el.className = `conn ${state}`;
+  el.title = { live: 'live', poll: 'connected (polling)', down: `offline: ${msg || ''}` }[state] || state;
+}
+
+let toastTimer;
+function toast(msg, err = false) {
+  let el = $('.toast');
+  if (!el) { el = document.createElement('div'); document.body.append(el); }
+  el.className = `toast${err ? ' err' : ''}`;
+  el.textContent = msg;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.remove(), err ? 6000 : 2500);
+}
+
+// ------------------------------------------------------------------ helpers
+
+const initials = (a) => ({ me: 'me', claude: 'CL', codex: 'CX', copilot: 'CP' })[a] || a.slice(0, 2);
+const av = (a, lg) => `<span class="av ${esc(a)}${lg ? ' lg' : ''}" title="${esc(a)}">${esc(initials(a))}</span>`;
+const kindTag = (k) => `<span class="kind ${k}">${KINDS[k].label}</span>`;
+const visible = () => [...S.st.items.values()].filter((i) => S.project === '*' || i.project === S.project);
+const needsMe = (i) => !i.closed && i.waiting_on.includes(HUMAN);
+const isUnread = (i) => i.last_speaker !== HUMAN && (S.seen[i.id] || 0) < i.last_activity;
+function markSeen(i) {
+  if (!isUnread(i)) return;
+  S.seen[i.id] = i.last_activity;
+  localStorage.setItem('seen', JSON.stringify(S.seen));
+}
+function statusClass(i) {
+  if (i.status === 'resolved') return 'done';
+  if (i.status === 'cancelled') return 'cancelled';
+  if (i.is_blocked) return 'blocked';
+  if (i.status === 'in_progress') return 'progress';
+  return 'open';
+}
+const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
+function select(id, { view = true } = {}) {
+  S.selected = id;
+  S.editing = false;
+  if (id && location.hash !== `#/item/${id}`) history.replaceState(null, '', `#/item/${id}`);
+  if (id && view && matchMedia('(max-width: 760px)').matches) setView('thread');
+  else if (id && view && matchMedia('(max-width: 1100px)').matches && document.body.dataset.view !== 'inbox') setView('thread');
+  render();
+  scrollThread(true);
+}
+
+/** The element that scrolls the thread: the body on desktop, the whole pane on phones. */
+function threadScroller() {
+  return matchMedia('(max-width: 760px)').matches ? $('#thread') : $('#tBody');
+}
+let stickBottom = true;
+function scrollThread(force) {
+  const el = threadScroller();
+  if (el && (force || stickBottom)) el.scrollTop = el.scrollHeight;
+}
+document.addEventListener('scroll', (e) => {
+  const el = threadScroller();
+  if (e.target === el) stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+}, true);
+
+function setView(v) {
+  document.body.dataset.view = v;
+  if (v === 'graph' || v === 'tasks') { S.side = v; localStorage.setItem('side', v); }
+  render();
+}
+
+// ------------------------------------------------------------------ render
+
+function render() {
+  renderTop();
+  renderList();
+  renderThread();
+  renderSide();
+}
+
+function renderTop() {
+  const sel = $('#project');
+  const projects = S.st.projects;
+  const counts = Object.fromEntries(projects.map((p) => [p, [...S.st.items.values()].filter((i) => i.project === p && needsMe(i)).length]));
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const html = [`<option value="*">All projects${total ? ` (${total})` : ''}</option>`, ...projects.map((p) => `<option value="${esc(p)}">${esc(p)}${counts[p] ? ` (${counts[p]})` : ''}</option>`)].join('');
+  if (sel.innerHTML !== html) sel.innerHTML = html;
+  if (S.project !== '*' && !projects.includes(S.project) && projects.length) S.project = '*';
+  sel.value = S.project;
+  const mine = visible().filter(needsMe).length;
+  const badge = $('#tabBadge');
+  badge.textContent = mine;
+  badge.classList.toggle('hidden', !mine);
+  document.title = total ? `(${total}) ccchat` : 'ccchat';
+  $('#projectList').innerHTML = projects.map((p) => `<option value="${esc(p)}">`).join('');
+  document.querySelectorAll('#tabbar button').forEach((b) => b.classList.toggle('on', b.dataset.view === document.body.dataset.view));
+}
+
+function card(i) {
+  const to = expandTo(i.to, i.from, S.st.actors);
+  const pills = [];
+  if (i.priority === 'urgent' || i.priority === 'high') pills.push(`<span class="pill hi">${i.priority}</span>`);
+  if (i.blocking && !i.closed) pills.push(`<span class="pill warn">blocking ${esc(i.from)}</span>`);
+  if (i.unblocks && !i.closed) pills.push(`<span class="pill impact" title="open items waiting on this">unblocks ${i.unblocks}</span>`);
+  if (i.is_blocked) pills.push(`<span class="pill warn">blocked by ${i.blocked_by.map(esc).join(', ')}</span>`);
+  if (i.messages.length) pills.push(`<span class="pill">${i.messages.length} 💬</span>`);
+  if (i.attachments.length) pills.push(`<span class="pill">${i.attachments.length} 📎</span>`);
+  if (S.project === '*') pills.push(`<span class="pill proj">${esc(i.project)}</span>`);
+  return `<button class="card${i.id === S.selected ? ' sel' : ''}${needsMe(i) ? ' you' : ''}${i.closed ? ' closed' : ''}" data-id="${i.id}" type="button">
+    <div class="r1">${isUnread(i) ? '<span class="unread"></span>' : ''}${kindTag(i.kind)}<span class="id">${i.id}</span>${i.closed ? `<span>· ${statusLabel(i)}</span>` : ''}<span class="age">${age(i.last_activity)}</span></div>
+    <div class="title">${esc(i.title)}</div>
+    <div class="r3">${av(i.from)}<span class="arrow">→</span>${to.map((a) => av(a)).join('')}${pills.join('')}</div>
+  </button>`;
+}
+
+function matches(i) {
+  if (S.kind && i.kind !== S.kind) return false;
+  if (!S.q) return true;
+  const q = S.q.toLowerCase();
+  return i.id.toLowerCase().includes(q) || i.title.toLowerCase().includes(q) || i.body.toLowerCase().includes(q) || i.messages.some((m) => m.body.toLowerCase().includes(q));
+}
+
+function renderList() {
+  const chips = [['', 'All'], ...Object.entries(KINDS).map(([k, v]) => [k, v.label + 's'])];
+  const ch = chips.map(([k, l]) => `<button class="chip${S.kind === k ? ' on' : ''}" data-kind="${k}" type="button">${l}</button>`).join('');
+  if ($('#kindChips').innerHTML !== ch) $('#kindChips').innerHTML = ch;
+  const items = visible().filter(matches);
+  const open = items.filter((i) => !i.closed);
+  const you = open.filter(needsMe).sort(byImpact);
+  const blocked = open.filter((i) => !needsMe(i) && i.is_blocked).sort(byImpact);
+  const rest = open.filter((i) => !needsMe(i) && !i.is_blocked).sort((a, b) => b.last_activity - a.last_activity);
+  const done = items.filter((i) => i.closed).sort((a, b) => (b.resolved_at || 0) - (a.resolved_at || 0));
+  const sec = (title, list, cls = '', extra = '') =>
+    `<div class="section ${cls}">${title}<span class="count">${list.length}</span>${extra}</div>${list.map(card).join('')}`;
+  let html = '';
+  html += sec('Needs you', you, 'you') + (you.length ? '' : '<div class="empty" style="padding:10px 20px">Nothing waiting on you 🎉</div>');
+  if (blocked.length) html += sec('Blocked', blocked);
+  if (rest.length) html += sec('With agents', rest);
+  html += `<div class="section">Done<span class="count">${done.length}</span><button type="button" id="toggleDone">${S.showDone ? 'hide' : 'show'}</button></div>`;
+  if (S.showDone) html += done.slice(0, 60).map(card).join('');
+  if (!S.st.items.size) html = `<div class="empty">No conversations yet.<br><br>Agents start them with<br><code>ccchat question "…" --as codex</code><br><br>or tap <b>+ New</b>.</div>`;
+  const body = $('#listBody');
+  const st = body.scrollTop;
+  body.innerHTML = html;
+  body.scrollTop = st;
+}
+
+function ensureThreadShell() {
+  const t = $('#thread');
+  if ($('#tHead', t)) return;
+  t.innerHTML = `<div class="head" id="tHead"></div><div class="scroll" id="tBody"></div>
+  <div class="composer" id="tComposer">
+    <div class="pending-files" id="pendingFiles"></div>
+    <textarea id="reply" rows="1" placeholder="Reply… (markdown, ⌘/Ctrl+Enter to send)"></textarea>
+    <div class="row">
+      <button class="btn small" type="button" id="attachBtn" title="Attach files">📎</button>
+      <input type="file" id="fileInput" multiple hidden>
+      <span class="waiting grow" id="waitingNote"></span>
+      <button class="btn small ok" type="button" id="sendResolve"></button>
+      <button class="btn small primary" type="button" id="send">Send</button>
+    </div>
+  </div>`;
+  const ta = $('#reply');
+  ta.addEventListener('input', () => {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, innerHeight * 0.4) + 'px';
+    S.drafts.set(S.selected, ta.value);
+  });
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendReply(false); } });
+  $('#send').onclick = () => sendReply(false);
+  $('#sendResolve').onclick = () => sendReply(true);
+  $('#attachBtn').onclick = () => $('#fileInput').click();
+  $('#fileInput').onchange = (e) => { S.pendingFiles.push(...e.target.files); e.target.value = ''; renderPending(); };
+}
+
+function renderPending() {
+  $('#pendingFiles').innerHTML = S.pendingFiles.map((f, i) => `<span class="dep">📎 ${esc(f.name)} <button class="x" data-unpend="${i}" type="button">×</button></span>`).join('');
+}
+
+let lastThread = null;
+function renderThread() {
+  const t = $('#thread');
+  const i = S.selected && S.st.items.get(S.selected);
+  if (!i) {
+    lastThread = null;
+    t.innerHTML = `<div class="empty" style="margin:auto">${S.st.items.size ? 'Pick a conversation.' : ''}</div>`;
+    return;
+  }
+  ensureThreadShell();
+  markSeen(i);
+  const st = S.st;
+  const to = expandTo(i.to, i.from, st.actors);
+  const k = KINDS[i.kind];
+  const ref = (id) => { const x = st.items.get(id); return `<a class="dep ${x.closed ? 'done' : 'open'}" href="#/item/${id}" title="${esc(x.title)}">${id}</a>`; };
+  const actions = [];
+  if (!i.closed) {
+    if (i.kind === 'task' && i.status !== 'in_progress') actions.push(`<button class="btn small" data-act="start" type="button">▶ Start</button>`);
+    if (!i.options.length) actions.push(`<button class="btn small ok" data-act="resolve" type="button">✓ ${k.verb === 'Acknowledge' ? 'Acknowledge' : 'Mark ' + k.done.toLowerCase()}</button>`);
+    actions.push(`<button class="btn small danger" data-act="cancel" type="button">Cancel</button>`);
+  } else actions.push(`<button class="btn small" data-act="reopen" type="button">↺ Reopen</button>`);
+  actions.push(`<button class="btn small" data-act="edit" type="button">${S.editing ? 'Done editing' : '✎ Edit'}</button>`);
+
+  $('#tHead').innerHTML = `
+    <div class="row"><button class="back" data-act="back" type="button">‹ Back</button>${kindTag(i.kind)}<span class="muted" style="font-family:var(--mono);font-size:12px">${i.id}</span><span class="status ${statusClass(i)}">${statusLabel(i)}</span>${i.priority !== 'normal' ? `<span class="pill ${i.priority === 'low' ? '' : 'hi'}">${i.priority}</span>` : ''}${i.unblocks && !i.closed ? `<span class="pill impact">unblocks ${i.unblocks}</span>` : ''}</div>
+    <h1>${esc(i.title)}</h1>
+    <div class="meta">${av(i.from)} <b>${esc(i.from)}</b> → ${to.map((a) => av(a) + ' ' + esc(a)).join(', ') || '—'} · <span class="pill proj">${esc(i.project)}${i.branch ? ' @ ' + esc(i.branch) : ''}</span> · ${age(i.created_at)} ago</div>
+    ${i.depends_on.length || i.dependents.length ? `<div class="deps">${i.depends_on.length ? `<span class="muted">Needs</span> ${i.depends_on.map((d) => ref(d) + (S.editing ? `<button class="x" data-undep="${d}" type="button" title="remove">×</button>` : '')).join(' ')}` : ''}${i.dependents.length ? `<span class="muted" style="margin-left:6px">Unblocks</span> ${i.dependents.map(ref).join(' ')}` : ''}</div>` : ''}
+    <div class="actions">${actions.join('')}</div>
+    ${S.editing ? editPanel(i) : ''}`;
+
+  const parts = [];
+  const bodyFiles = i.attachments.filter((a) => !a.message_id || !st.messages.has(a.message_id));
+  parts.push(bubble(i.from, i.created_at, i.body || '*(no details)*', bodyFiles, true, i.kind));
+  if (i.options.length) {
+    parts.push(`<div class="options"><div class="lbl">${i.closed ? 'Options' : 'Choose an option'}</div>${i.options.map((o, n) => `<button class="opt${i.chosen_option === o ? ' chosen' : ''}" data-opt="${n}" type="button" ${i.closed ? 'disabled' : ''}><span class="n">${n + 1}</span><span>${esc(o)}</span></button>`).join('')}${!i.closed ? '<div class="muted" style="font-size:12px">Anything typed in the reply box is added as your reasoning.</div>' : ''}</div>`);
+  }
+  const timeline = [
+    ...i.messages.map((m) => ({ ts: m.ts, html: bubble(m.author, m.ts, m.body, m.attachments.map((id) => st.attachments.get(id)).filter(Boolean)) })),
+  ];
+  if (i.closed) timeline.push({ ts: i.resolved_at, html: `<div class="sys ${i.status === 'resolved' ? 'ok' : ''}">${i.status === 'resolved' ? '✓' : '✕'} ${statusLabel(i)} by <b>${esc(i.resolved_by)}</b> ${age(i.resolved_at)} ago${i.resolution && i.resolution !== k.done ? `: ${esc(i.resolution)}` : ''}</div>` });
+  timeline.sort((a, b) => a.ts - b.ts);
+  parts.push(...timeline.map((x) => x.html));
+
+  const body = $('#tBody');
+  const html = `<div class="msgs">${parts.join('')}</div>`;
+  if (body.dataset.html !== html) {
+    const sc = threadScroller();
+    const keep = sc.scrollTop;
+    body.innerHTML = html;
+    body.dataset.html = html;
+    if (lastThread !== i.id) stickBottom = true;
+    if (stickBottom) scrollThread(true);
+    else sc.scrollTop = keep;
+    loadInlineFiles();
+  }
+
+  if (lastThread !== i.id) {
+    $('#reply').value = S.drafts.get(i.id) || '';
+    S.pendingFiles = [];
+    renderPending();
+    lastThread = i.id;
+  }
+  $('#sendResolve').textContent = i.closed ? '' : `Send & ${k.verb.toLowerCase()}`;
+  $('#sendResolve').classList.toggle('hidden', i.closed || i.options.length > 0);
+  $('#waitingNote').innerHTML = i.closed ? '' : i.waiting_on.length ? `waiting on ${i.waiting_on.map((a) => av(a)).join('')}` : '';
+}
+
+function editPanel(i) {
+  const st = S.st;
+  const actors = [...new Set([...AGENTS, ...st.actors.filter((a) => a !== HUMAN)])];
+  const candidates = [...st.items.values()].filter((x) => x.id !== i.id && !i.depends_on.includes(x.id) && !x.closed && x.project === i.project && !dependsOn(x, i.id));
+  return `<div class="edit-panel">
+    <span>To</span><div class="seg">${[HUMAN, ...actors].map((a) => `<button type="button" class="${i.to.includes(a) ? 'on' : ''}" data-toggle-to="${esc(a)}">${esc(a)}</button>`).join('')}</div>
+    <span>Priority</span><select data-edit="priority">${PRIORITIES.map((p) => `<option ${p === i.priority ? 'selected' : ''}>${p}</option>`).join('')}</select>
+    <span>Needs</span><select data-edit="dep"><option value="">+ add a dependency…</option>${candidates.map((x) => `<option value="${x.id}">${x.id} · ${esc(x.title.slice(0, 60))}</option>`).join('')}</select>
+    <span>Title</span><input data-edit="title" value="${esc(i.title)}">
+  </div>`;
+}
+
+function dependsOn(item, targetId, seen = new Set()) {
+  if (seen.has(item.id)) return false;
+  seen.add(item.id);
+  return item.depends_on.some((d) => d === targetId || dependsOn(S.st.items.get(d), targetId, seen));
+}
+
+function bubble(author, ts, body, files = [], isBody = false, kind = '') {
+  const mine = author === HUMAN;
+  return `<div class="msg${mine ? ' mine' : ''}${isBody ? ' body' : ''}">${av(author, true)}<div class="bubble" ${isBody ? `style="--kc:var(--k-${kind})"` : ''}>
+    <div class="who"><b>${esc(author)}</b><span>${age(ts)} ago</span></div>
+    ${markdown(body)}
+    ${files.length ? `<div class="files">${files.map(fileCard).join('')}</div>` : ''}
+  </div></div>`;
+}
+
+const isTextFile = (a) => /^(text\/|application\/json)/.test(a.mime) || /\.(md|txt|json|ya?ml|toml|csv|diff|patch|log)$/i.test(a.name);
+const isImage = (a) => /^image\/(png|jpe?g|gif|webp)$/.test(a.mime);
+function fileCard(a) {
+  return `<div class="file" data-file="${a.id}"><div class="fh">📄<span class="n">${esc(a.name)}</span><span class="muted">${fmtSize(a.size)}</span><button class="btn small" data-open-file="${a.id}" type="button">Open</button></div><div class="fb hidden"></div></div>`;
+}
+
+async function loadFile(a) {
+  if (S.files.has(a.id)) return S.files.get(a.id);
+  const res = await api(`/api/attachments/${a.id}`, { raw: true });
+  const blob = await res.blob();
+  const f = { url: URL.createObjectURL(blob), text: isTextFile(a) ? await blob.text() : null };
+  S.files.set(a.id, f);
+  return f;
+}
+
+async function showFile(el, a) {
+  const fb = $('.fb', el);
+  try {
+    const f = await loadFile(a);
+    if (isImage(a)) fb.innerHTML = `<img src="${f.url}" alt="${esc(a.name)}">`;
+    else if (f.text != null) fb.innerHTML = /\.(md|markdown)$/i.test(a.name) || a.mime === 'text/markdown' ? markdown(f.text) : `<pre><code>${esc(f.text)}</code></pre>`;
+    else fb.innerHTML = `<a href="${f.url}" download="${esc(a.name)}">Download ${esc(a.name)}</a>`;
+    fb.classList.remove('hidden');
+    $('[data-open-file]', el).textContent = 'Hide';
+    scrollThread(false);
+    fb.querySelector('img')?.addEventListener('load', () => scrollThread(false));
+  } catch (err) {
+    fb.textContent = `Could not load: ${err.message}`;
+    fb.classList.remove('hidden');
+  }
+}
+
+function loadInlineFiles() {
+  // auto-expand small text files and images: that's usually the content agents are sending you
+  document.querySelectorAll('#tBody .file').forEach((el) => {
+    const a = S.st.attachments.get(el.dataset.file);
+    if (a && ((isTextFile(a) && a.size < 40000) || (isImage(a) && a.size < 800000))) showFile(el, a);
+  });
+}
+
+// ------------------------------------------------------------------ side: graph + tasks
+
+let graph;
+function renderSide() {
+  document.body.dataset.side = S.side;
+  document.querySelectorAll('.sidetabs .tab').forEach((b) => b.classList.toggle('on', b.dataset.side === S.side));
+  $('#graphPane').classList.toggle('hidden', S.side !== 'graph');
+  $('#tasksPane').classList.toggle('hidden', S.side !== 'tasks');
+  if (S.side === 'graph') renderGraph();
+  else renderBoard();
+}
+
+function renderGraph() {
+  graph ||= new Graph($('#graph'), { onSelect: (id) => select(id, { view: !matchMedia('(min-width: 761px)').matches || document.body.dataset.view !== 'graph' }), tip: $('#gTip') });
+  $('#gClosed').textContent = S.showClosed ? 'Hide done' : 'Show done';
+  $('#gPeople').textContent = S.showPeople ? 'Hide people' : 'Show people';
+  const items = visible();
+  const open = new Set(items.filter((i) => !i.closed).map((i) => i.id));
+  // closed items stay visible while something open still hangs off them
+  const keep = items.filter((i) => S.showClosed || open.has(i.id) || i.dependents.some((d) => open.has(d)) || i.id === S.selected);
+  const ids = new Set(keep.map((i) => i.id));
+  const nodes = keep.map((i) => ({ id: i.id, kind: i.kind, title: i.title, closed: i.closed, blocked: i.is_blocked, needsMe: needsMe(i), depth: i.depth }));
+  const edges = S.st.edges.filter((e) => ids.has(e.from) && ids.has(e.to)).map((e) => ({ source: e.to, target: e.from, type: 'dep', open: !S.st.items.get(e.to).closed }));
+  if (S.showPeople) {
+    const counts = {};
+    for (const i of keep) for (const a of i.waiting_on) { counts[a] = (counts[a] || 0) + 1; edges.push({ source: i.id, target: `actor:${a}`, type: 'wait' }); }
+    for (const [a, n] of Object.entries(counts)) nodes.push({ id: `actor:${a}`, actor: true, title: a, count: n, depth: 0 });
+  }
+  graph.setData(nodes, edges, S.selected);
+}
+
+const COLS = [
+  { key: 'blocked', label: 'Blocked', color: 'var(--danger)' },
+  { key: 'todo', label: 'To do', color: 'var(--accent)' },
+  { key: 'progress', label: 'In progress', color: 'var(--k-question)' },
+  { key: 'done', label: 'Done', color: 'var(--ok)' },
+];
+function column(i) {
+  if (i.closed) return 'done';
+  if (i.is_blocked) return 'blocked';
+  return i.status === 'in_progress' ? 'progress' : 'todo';
+}
+
+function renderBoard() {
+  const who = [['', 'Everyone'], [HUMAN, 'Me'], ...AGENTS.map((a) => [a, a])];
+  $('#boardTools').innerHTML = `${who.map(([v, l]) => `<button class="chip${S.boardWho === v ? ' on' : ''}" data-who="${v}" type="button">${l}</button>`).join('')}
+    <button class="chip${S.boardAllKinds ? ' on' : ''}" data-allkinds type="button" title="Also show questions, decisions, blockers and notes">All kinds</button>
+    <span style="flex:1"></span><button class="btn small" data-newtask type="button">+ Task</button>`;
+  let items = visible().filter((i) => (S.boardAllKinds ? true : i.kind === 'task'));
+  if (S.boardWho) items = items.filter((i) => expandTo(i.to, null, S.st.actors).includes(S.boardWho) || (i.to.length === 0 && i.from === S.boardWho));
+  if (S.q) items = items.filter(matches);
+  const by = Object.fromEntries(COLS.map((c) => [c.key, []]));
+  for (const i of items) by[column(i)].push(i);
+  by.done.sort((a, b) => (b.resolved_at || 0) - (a.resolved_at || 0)).splice(40);
+  for (const k of ['blocked', 'todo', 'progress']) by[k].sort(byImpact);
+  $('#board').innerHTML = COLS.map((c) => `<div class="col" data-col="${c.key}"><h3><span class="dot" style="background:${c.color}"></span>${c.label}<span class="count section" style="padding:0">${by[c.key].length}</span></h3>
+    <div class="cards">${by[c.key].map(taskCard).join('') || '<div class="muted" style="font-size:12px;padding:6px 4px">—</div>'}</div></div>`).join('');
+}
+
+function taskCard(i) {
+  const to = expandTo(i.to, i.from, S.st.actors);
+  const col = column(i);
+  const qa = [];
+  if (col === 'todo') qa.push(`<button class="btn small" data-quick="start" data-id="${i.id}" type="button">▶ Start</button>`);
+  if (col === 'todo' || col === 'progress') qa.push(`<button class="btn small ok" data-quick="done" data-id="${i.id}" type="button">✓ ${i.kind === 'task' ? 'Done' : KINDS[i.kind].done}</button>`);
+  return `<div class="tcard${i.id === S.selected ? ' sel' : ''}" data-id="${i.id}" draggable="true" role="button" tabindex="0">
+    <div class="r">${i.kind !== 'task' ? kindTag(i.kind) : ''}<span style="font-family:var(--mono);font-size:11px">${i.id}</span>${isUnread(i) ? '<span class="unread"></span>' : ''}<span class="sp"></span>${age(i.last_activity)}</div>
+    <div class="t">${esc(i.title)}</div>
+    <div class="r">${to.map((a) => av(a)).join('')}${i.priority === 'high' || i.priority === 'urgent' ? `<span class="pill hi">${i.priority}</span>` : ''}${i.is_blocked ? `<span class="pill warn">needs ${i.blocked_by.join(', ')}</span>` : ''}${i.unblocks && !i.closed ? `<span class="pill impact">unblocks ${i.unblocks}</span>` : ''}${S.project === '*' ? `<span class="pill proj">${esc(i.project)}</span>` : ''}${i.messages.length ? `<span class="pill">${i.messages.length} 💬</span>` : ''}</div>
+    ${i.closed && i.resolution && i.resolution !== KINDS[i.kind].done ? `<div class="muted" style="font-size:12px;margin-top:5px">${esc(i.resolution.slice(0, 140))}</div>` : ''}
+    ${qa.length ? `<div class="qa">${qa.join('')}</div>` : ''}
+  </div>`;
+}
+
+// ------------------------------------------------------------------ actions
+
+async function update(i, set, message) {
+  const ts = Date.now();
+  const evs = [];
+  if (message) evs.push(makeEvent(HUMAN, 'message.add', { id: newMessageId(), item_id: i.id, body: message }, ts));
+  evs.push(makeEvent(HUMAN, 'item.update', { id: i.id, set }, ts + 1));
+  await post(evs);
+}
+
+async function sendReply(resolve) {
+  const i = S.st.items.get(S.selected);
+  if (!i) return;
+  const ta = $('#reply');
+  const body = ta.value.trim();
+  if (!body && !S.pendingFiles.length && !resolve) return;
+  const btns = [$('#send'), $('#sendResolve')];
+  btns.forEach((b) => (b.disabled = true));
+  try {
+    const ts = Date.now();
+    const mid = newMessageId();
+    const files = await uploadFiles(i.id, mid, S.pendingFiles, ts);
+    const evs = [];
+    if (body || files.length) evs.push(makeEvent(HUMAN, 'message.add', { id: mid, item_id: i.id, body, attachments: files.map((e) => e.data.id) }, ts), ...files);
+    if (resolve) evs.push(makeEvent(HUMAN, 'item.update', { id: i.id, set: { status: 'resolved', resolution: body || KINDS[i.kind].done } }, ts + 50));
+    ta.value = '';
+    ta.style.height = '';
+    S.drafts.delete(i.id);
+    S.pendingFiles = [];
+    renderPending();
+    await post(evs);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+  }
+}
+
+async function chooseOption(i, n) {
+  const opt = i.options[n];
+  const why = $('#reply').value.trim();
+  if (!confirm(`Decide ${i.id}: "${opt}"?${why ? `\n\nReason: ${why}` : ''}`)) return;
+  $('#reply').value = '';
+  S.drafts.delete(i.id);
+  await update(i, { status: 'resolved', chosen_option: opt, resolution: why ? `${opt} — ${why}` : opt }, why || null);
+}
+
+async function act(name, i) {
+  switch (name) {
+    case 'back': return setView('inbox');
+    case 'edit': S.editing = !S.editing; return render();
+    case 'start': return update(i, { status: 'in_progress' });
+    case 'reopen': return update(i, { status: 'open', resolution: null, chosen_option: null });
+    case 'cancel': if (confirm(`Cancel ${i.id}?`)) await update(i, { status: 'cancelled' }); return;
+    case 'resolve': {
+      const text = $('#reply').value.trim();
+      if (text) return sendReply(true);
+      return update(i, { status: 'resolved', resolution: KINDS[i.kind].done });
+    }
+  }
+}
+
+// ------------------------------------------------------------------ new item dialog
+
+function openNew(kind = 'question') {
+  const dlg = $('#newDlg');
+  const f = $('#newForm');
+  f.reset();
+  let k = kind;
+  const to = new Set(['agents']);
+  const renderSeg = () => {
+    $('#newKind').innerHTML = Object.entries(KINDS).map(([key, v]) => `<button type="button" class="${key === k ? 'on' : ''}" data-k="${key}">${v.label}</button>`).join('');
+    $('#newTo').innerHTML = [['agents', 'All agents'], ...AGENTS.map((a) => [a, a])].map(([v, l]) => `<button type="button" class="${to.has(v) ? 'on' : ''}" data-to="${v}">${l}</button>`).join('');
+    $('#newOptsWrap').classList.toggle('hidden', k !== 'decision');
+  };
+  renderSeg();
+  $('#newKind').onclick = (e) => { const b = e.target.closest('[data-k]'); if (b) { k = b.dataset.k; renderSeg(); } };
+  $('#newTo').onclick = (e) => {
+    const b = e.target.closest('[data-to]');
+    if (!b) return;
+    const v = b.dataset.to;
+    if (v === 'agents') { to.clear(); to.add('agents'); } else { to.delete('agents'); to.has(v) ? to.delete(v) : to.add(v); if (!to.size) to.add('agents'); }
+    renderSeg();
+  };
+  const recent = [...S.st.items.values()].sort((a, b) => b.last_activity - a.last_activity)[0];
+  f.project.value = S.project !== '*' ? S.project : recent?.project || '';
+  const fillDeps = () => {
+    $('#newDeps').innerHTML = [...S.st.items.values()].filter((i) => !i.closed && (!f.project.value || i.project === f.project.value)).sort(byImpact).map((i) => `<option value="${i.id}">${i.id} · ${esc(i.title.slice(0, 70))}</option>`).join('');
+  };
+  fillDeps();
+  f.project.onchange = fillDeps;
+  dlg.showModal();
+  setTimeout(() => f.title.focus(), 50);
+  f.onsubmit = async (e) => {
+    if (e.submitter?.value !== 'ok') return;
+    e.preventDefault();
+    const id = newItemId(k);
+    const ts = Date.now();
+    try {
+      const files = await uploadFiles(id, null, [...f.files.files], ts);
+      const options = k === 'decision' ? f.options.value.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+      const deps = [...$('#newDeps').selectedOptions].map((o) => o.value);
+      await post([
+        makeEvent(HUMAN, 'item.create', { id, kind: k, title: f.title.value.trim(), body: f.body.value, project: f.project.value.trim() || 'default', to: [...to], priority: f.priority.value, options, depends_on: deps }, ts),
+        ...files,
+      ]);
+      dlg.close();
+      select(id);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+}
+
+// ------------------------------------------------------------------ wiring
+
+document.addEventListener('click', async (e) => {
+  const t = e.target;
+  const cardEl = t.closest('.card[data-id]');
+  if (cardEl) return select(cardEl.dataset.id);
+  const kind = t.closest('[data-kind]');
+  if (kind && kind.closest('#kindChips')) { S.kind = kind.dataset.kind; return render(); }
+  if (t.closest('#toggleDone')) { S.showDone = !S.showDone; return render(); }
+  const i = S.st.items.get(S.selected);
+  const a = t.closest('[data-act]');
+  if (a) return act(a.dataset.act, i);
+  const opt = t.closest('[data-opt]');
+  if (opt && i) return chooseOption(i, Number(opt.dataset.opt));
+  const of = t.closest('[data-open-file]');
+  if (of) {
+    const el = of.closest('.file');
+    const fb = $('.fb', el);
+    if (!fb.classList.contains('hidden')) { fb.classList.add('hidden'); of.textContent = 'Open'; return; }
+    return showFile(el, S.st.attachments.get(el.dataset.file));
+  }
+  const unp = t.closest('[data-unpend]');
+  if (unp) { S.pendingFiles.splice(Number(unp.dataset.unpend), 1); return renderPending(); }
+  const ud = t.closest('[data-undep]');
+  if (ud && i) return post([makeEvent(HUMAN, 'edge.remove', { from: i.id, to: ud.dataset.undep, type: 'depends_on' })]);
+  const tt = t.closest('[data-toggle-to]');
+  if (tt && i) {
+    const v = tt.dataset.toggleTo;
+    const next = i.to.includes(v) ? i.to.filter((x) => x !== v) : [...i.to, v];
+    return update(i, { to: next });
+  }
+  const side = t.closest('.sidetabs [data-side]');
+  if (side) {
+    S.side = side.dataset.side;
+    localStorage.setItem('side', S.side);
+    if (matchMedia('(max-width: 1100px)').matches) setView(S.side);
+    return render();
+  }
+  const tab = t.closest('#tabbar [data-view]');
+  if (tab) return setView(tab.dataset.view);
+  const who = t.closest('[data-who]');
+  if (who) { S.boardWho = who.dataset.who; return render(); }
+  if (t.closest('[data-allkinds]')) { S.boardAllKinds = !S.boardAllKinds; localStorage.setItem('boardAllKinds', S.boardAllKinds ? '1' : '0'); return render(); }
+  if (t.closest('[data-newtask]')) return openNew('task');
+  const q = t.closest('[data-quick]');
+  if (q) {
+    const it = S.st.items.get(q.dataset.id);
+    return q.dataset.quick === 'start' ? update(it, { status: 'in_progress' }) : update(it, { status: 'resolved', resolution: KINDS[it.kind].done });
+  }
+  const tc = t.closest('.tcard[data-id]');
+  if (tc) return select(tc.dataset.id, { view: true });
+});
+
+document.addEventListener('change', (e) => {
+  const i = S.st.items.get(S.selected);
+  const ed = e.target.closest('[data-edit]');
+  if (!ed || !i) return;
+  if (ed.dataset.edit === 'priority') update(i, { priority: ed.value });
+  if (ed.dataset.edit === 'title' && ed.value.trim()) update(i, { title: ed.value.trim() });
+  if (ed.dataset.edit === 'dep' && ed.value) post([makeEvent(HUMAN, 'edge.add', { from: i.id, to: ed.value, type: 'depends_on' })]);
+});
+
+// drag & drop on the task board
+document.addEventListener('dragstart', (e) => {
+  const c = e.target.closest?.('.tcard');
+  if (c) e.dataTransfer.setData('text/plain', c.dataset.id);
+});
+document.addEventListener('dragover', (e) => {
+  const col = e.target.closest?.('.col');
+  if (!col) return;
+  e.preventDefault();
+  document.querySelectorAll('.col.drop').forEach((c) => c !== col && c.classList.remove('drop'));
+  col.classList.add('drop');
+});
+document.addEventListener('drop', (e) => {
+  const col = e.target.closest?.('.col');
+  document.querySelectorAll('.col.drop').forEach((c) => c.classList.remove('drop'));
+  if (!col) return;
+  e.preventDefault();
+  const it = S.st.items.get(e.dataTransfer.getData('text/plain'));
+  if (!it) return;
+  const to = col.dataset.col;
+  if (to === column(it)) return;
+  if (to === 'blocked') return toast('Blocked is automatic: add a dependency from the item’s Edit panel.');
+  if (to === 'done') return update(it, { status: 'resolved', resolution: KINDS[it.kind].done });
+  if (to === 'progress') return update(it, { status: 'in_progress' });
+  if (to === 'todo') return update(it, { status: 'open', resolution: null, chosen_option: null });
+});
+document.addEventListener('keydown', (e) => {
+  const c = e.target.closest?.('.tcard');
+  if (c && e.key === 'Enter') select(c.dataset.id);
+});
+
+$('#project').onchange = (e) => { S.project = e.target.value; localStorage.setItem('project', S.project); render(); if (graph) graph.fit(); };
+$('#search').oninput = (e) => { S.q = e.target.value.trim(); render(); };
+$('#newBtn').onclick = () => openNew();
+$('#gFit').onclick = () => graph?.fit();
+$('#gClosed').onclick = () => { S.showClosed = !S.showClosed; render(); };
+$('#gPeople').onclick = () => { S.showPeople = !S.showPeople; render(); };
+
+function route() {
+  const m = location.hash.match(/^#\/item\/([A-Z]-[0-9A-Z]{5})/i);
+  if (m && S.st.items.has(m[1].toUpperCase())) select(m[1].toUpperCase());
+}
+window.addEventListener('hashchange', route);
+
+(async function boot() {
+  try {
+    S.me = await api('/api/me');
+  } catch (err) {
+    setConn('down', err.message);
+  }
+  await pull();
+  if (!S.selected) {
+    const first = visible().filter(needsMe).sort(byImpact)[0];
+    if (first && matchMedia('(min-width: 761px)').matches) S.selected = first.id;
+  }
+  route();
+  render();
+  connectLive();
+})();

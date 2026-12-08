@@ -1,0 +1,133 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { repoFromRemote, parseArgs } from '../cli/ccchat.js';
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'ccchat.js');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccchat-test-'));
+const homeA = path.join(tmp, 'a');
+const homeB = path.join(tmp, 'b');
+const homeServer = path.join(tmp, 'server');
+const run = promisify(execFile);
+// Run without agent auto-detection so tests behave the same inside Claude Code.
+const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDECODE|AI_AGENT|CCCHAT_)/.test(k)));
+
+async function cc(home, args, { ok = true } = {}) {
+  try {
+    const r = await run(process.execPath, [BIN, ...args, '--project', 'acme/app'], { env: { ...baseEnv, CCCHAT_HOME: home, NO_COLOR: '1' }, cwd: tmp });
+    return { code: 0, out: r.stdout, err: r.stderr };
+  } catch (e) {
+    if (ok) throw new Error(`ccchat ${args.join(' ')} failed (${e.code}): ${e.stderr}`);
+    return { code: e.code, out: e.stdout, err: e.stderr };
+  }
+}
+const json = async (home, args) => JSON.parse((await cc(home, [...args, '--json'])).out);
+
+let server;
+const PORT = 7000 + Math.floor(Math.random() * 900);
+
+before(async () => {
+  server = spawn(process.execPath, [BIN, 'serve', '--port', String(PORT)], { env: { ...baseEnv, CCCHAT_HOME: homeServer }, stdio: 'pipe' });
+  await new Promise((resolve, reject) => {
+    server.stdout.on('data', (d) => d.toString().includes('web UI') && resolve());
+    server.on('exit', (c) => reject(new Error(`server exited ${c}`)));
+  });
+});
+after(() => {
+  server?.kill();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('arg parsing and repo detection', () => {
+  const { pos, flags } = parseArgs(['ask', 'hi', 'there', '--to', 'me,codex', '-f', 'a.md', '-f', 'b.md', '--blocking', '--priority=high']);
+  assert.deepEqual(pos, ['ask', 'hi', 'there']);
+  assert.deepEqual(flags.file, ['a.md', 'b.md']);
+  assert.deepEqual(flags.to, ['me,codex']);
+  assert.equal(flags.blocking, true);
+  assert.equal(flags.priority, 'high');
+  assert.equal(repoFromRemote('git@github.com:acme/app.git'), 'acme/app');
+  assert.equal(repoFromRemote('https://github.com/acme/app'), 'acme/app');
+  assert.equal(repoFromRemote('ssh://git@host:22/acme/app.git/'), 'acme/app');
+});
+
+test('requires an identity', async () => {
+  const r = await cc(homeA, ['question', 'who am i'], { ok: false });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /--as/);
+});
+
+test('full local flow: ask, reply, inbox, decide, dependencies', async () => {
+  const plan = path.join(tmp, 'plan.md');
+  fs.writeFileSync(plan, '# Plan\n- one\n');
+  const d = (await json(homeA, ['decision', 'Pick a DB', '--as', 'claude', '--option', 'SQLite', '--option', 'Postgres', '-f', plan, '--blocking'])).item;
+  assert.match(d.id, /^D-/);
+  assert.deepEqual(d.waiting_on, ['me']);
+  assert.equal(d.attachments[0].name, 'plan.md');
+
+  const t = (await json(homeA, ['task', 'Wire the DB', '--as', 'me', '--to', 'codex', '--depends-on', d.id])).item;
+  assert.equal(t.is_blocked, true);
+
+  const inbox = await json(homeA, ['inbox', '--as', 'me']);
+  assert.deepEqual(inbox.waiting_on_you.map((i) => i.id), [d.id]);
+  // second read: nothing new
+  assert.equal((await json(homeA, ['inbox', '--as', 'me'])).new_activity.length, 0);
+
+  await cc(homeA, ['reply', d.id, '-m', 'What about backups?', '--as', 'me']);
+  const cl = await json(homeA, ['inbox', '--as', 'claude']);
+  assert.equal(cl.waiting_on_you[0].id, d.id);
+  assert.equal(cl.new_activity[0].events[0].data.body, 'What about backups?');
+
+  const r = await json(homeA, ['resolve', d.id.toLowerCase(), '--option', '1', '-m', 'simpler', '--as', 'me']);
+  assert.equal(r.item.status, 'resolved');
+  assert.equal(r.item.chosen_option, 'SQLite');
+
+  // codex hears that its task was unblocked
+  const cx = await json(homeA, ['inbox', '--as', 'codex']);
+  const forTask = cx.new_activity.find((a) => a.item.id === t.id);
+  assert.ok(forTask.events.some((e) => e.type === 'item.update' && e.data.set.status === 'resolved'));
+  assert.equal(forTask.item.is_blocked, false);
+
+  const shown = (await cc(homeA, ['show', d.id, '--files'])).out;
+  assert.match(shown, /# Plan/);
+  assert.match(shown, /Decided by me/);
+});
+
+test('cycles are rejected', async () => {
+  const a = (await json(homeA, ['task', 'A', '--as', 'me', '--to', 'codex'])).item.id;
+  const b = (await json(homeA, ['task', 'B', '--as', 'me', '--to', 'codex', '--depends-on', a])).item.id;
+  const r = await cc(homeA, ['link', a, '--depends-on', b, '--as', 'me'], { ok: false });
+  assert.match(r.err, /cycle/);
+});
+
+test('wait returns on reply and times out with exit 2', async () => {
+  const q = (await json(homeA, ['question', 'Ready?', '--as', 'codex'])).item.id;
+  const timeout = await cc(homeA, ['wait', q, '--as', 'codex', '--timeout', '1', '--interval', '1'], { ok: false });
+  assert.equal(timeout.code, 2);
+  const waiting = cc(homeA, ['wait', q, '--as', 'codex', '--timeout', '20', '--interval', '1']);
+  await new Promise((r) => setTimeout(r, 600));
+  await cc(homeA, ['reply', q, '-m', 'yes go', '--as', 'me']);
+  const done = await waiting;
+  assert.match(done.out, /yes go/);
+});
+
+test('two machines sync through a server, attachments included', async () => {
+  const remote = `http://127.0.0.1:${PORT}`;
+  await cc(homeA, ['config', 'set', 'remote', remote]);
+  await cc(homeB, ['config', 'set', 'remote', remote]);
+  await cc(homeA, ['sync']);
+  const notes = path.join(tmp, 'notes.md');
+  fs.writeFileSync(notes, 'shared notes');
+  const n = (await json(homeA, ['note', 'Heads up', '--as', 'claude', '--to', 'agents', '-f', notes])).item;
+  const listed = await json(homeB, ['list', '--all-projects']);
+  assert.ok(listed.items.some((i) => i.id === n.id));
+  const content = (await cc(homeB, ['file', n.attachments[0].id])).out;
+  assert.equal(content, 'shared notes');
+  await cc(homeB, ['reply', n.id, '-m', 'ack from B', '--as', 'copilot']);
+  const shown = await json(homeA, ['show', n.id]);
+  assert.equal(shown.messages.at(-1).body, 'ack from B');
+});

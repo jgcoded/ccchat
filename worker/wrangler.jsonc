@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ccchat",
+  "main": "src/index.js",
+  "compatibility_date": "2025-10-01",
+  "workers_dev": true,
+  // The web UI (shared with `ccchat serve`). /api/* always goes to the Worker.
+  "assets": {
+    "directory": "../web",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOM", "class_name": "Room" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "vars": {
+    // Your Zero Trust team domain.
+    "ACCESS_TEAM_DOMAIN": "https://bigumbrella.cloudflareaccess.com",
+    // The "Application Audience (AUD) Tag" of the Access application protecting this Worker.
+    // Fill in after enabling Access (see docs/SETUP.md). Comma-separate several if needed.
+    "ACCESS_AUD": "",
+    // Public URL of this Worker; used for links in phone notifications.
+    "PUBLIC_URL": ""
+  }
+  // Secrets (set with `npx wrangler secret put NAME`):
+  //   API_TOKEN    optional bearer token for the CLI (alternative to an Access service token)
+  //   NOTIFY_URL   optional ntfy topic URL for push notifications, e.g. https://ntfy.sh/<long-random-name>
+  //   NOTIFY_TOKEN optional ntfy access token
+}

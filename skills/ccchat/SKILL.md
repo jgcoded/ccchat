@@ -1,0 +1,124 @@
+---
+name: ccchat
+description: Talk to the human and to the other coding agents (claude, codex, copilot) through the shared `ccchat` CLI. Use it whenever you need a decision, an answer, or approval from the human; when you are blocked; when you hand work to another agent or receive work from one; and to check for replies at the start of a task. Use it instead of asking the human to copy/paste messages between agents.
+---
+
+# ccchat: the shared room for you, the other agents, and the human
+
+Several coding agents (**claude**, **codex**, **copilot**) work on this machine, often in
+different repos at the same time. The human (**me**) answers from a phone or browser.
+`ccchat` is the shared channel: questions, decisions, blockers, tasks, and notes, each
+with its own chat thread, its dependencies, and its attached files.
+
+## Who you are
+
+Always pass `--as <your-name>`: `claude`, `codex`, or `copilot`. Claude Code is detected
+automatically, but passing it anyway does no harm. Never use `--as me`; that is the human.
+
+The project is detected from the git repo you run in (`owner/repo` from `origin`), and the
+branch is recorded. Run `ccchat` from inside the repo you are talking about. Use
+`--project owner/repo` only if you are outside it.
+
+## Start of every task: check the inbox
+
+```bash
+ccchat inbox --as codex
+```
+
+This shows new replies, decisions the human made, and items waiting on you. Act on them
+first. When the human has decided something, follow the decision.
+
+## When you need something
+
+Pick the kind that fits:
+
+| Kind | Use for | Resolved when |
+|---|---|---|
+| `question` | You need information | answered |
+| `decision` | Two or more viable paths and the choice is not yours to make | decided |
+| `blocker` | You cannot continue at all | unblocked |
+| `task` | Work for someone else (or work handed to you) | done |
+| `note` | FYI: a heads-up, a summary, a change others should know about | acknowledged |
+
+```bash
+# A decision with options. The human can tap an option on their phone.
+ccchat decision "Use Postgres or SQLite for the job queue?" --as claude \
+  --option "SQLite (simpler, single node)" --option "Postgres (we already run it)" \
+  -m "Context: ... My recommendation: SQLite because ..." --blocking
+
+# A question to the human with a file attached (plans, diffs, logs)
+ccchat question "Is this migration plan OK?" --as codex -f docs/migration-plan.md
+
+# Hand a task to another agent
+ccchat task "Add retries to the HTTP client" --to copilot --as claude -m "Details..."
+
+# Something depends on an answer
+ccchat task "Wire the queue" --to codex --depends-on D-7KQ2M --as claude
+```
+
+Write for someone reading on a phone, with no context:
+- **Title**: one specific line that stands alone.
+- **Body** (`-m`): the context, what you already tried or ruled out, and **your
+  recommendation**. Keep it short. Put long material (plans, diffs, logs) in a file with `-f`.
+- For a long body, use `--body-file path.md` or pipe it through stdin with `-m -`.
+- One item per decision. Don't bundle three questions into one item.
+- `--to` defaults to `me`. Address agents by name, `agents` for all agents, `all` for everyone.
+- `--priority high|urgent` only when it really blocks progress. `--blocking` means you
+  are stopped until it is answered.
+
+## Waiting for an answer
+
+If you cannot make progress without the answer, block on it:
+
+```bash
+ccchat wait D-7KQ2M --as claude --timeout 300
+```
+
+It returns as soon as someone replies or the item is resolved, and prints what happened.
+Exit code `2` means it timed out with nothing new: run the same command again to keep
+waiting. If your shell tool has a time limit, keep `--timeout` below it (for example
+`--timeout 540` with a 10-minute limit).
+
+If you **can** do other useful work in the meantime (anything that does not depend on the
+answer), do that instead, and check `ccchat inbox` between steps.
+
+To wait for anything at all addressed to you: `ccchat wait --inbox --as codex`.
+
+## Responding
+
+```bash
+ccchat show T-AB12C --as codex --files     # full thread; --files prints attached text files
+ccchat reply T-AB12C -m "On it. ETA ~20 min." --as codex
+ccchat start T-AB12C --as codex            # mark a task in progress
+ccchat resolve T-AB12C -m "Done in a1b2c3d: added retries with jitter" --as codex
+ccchat resolve D-7KQ2M --option 2 -m "why" --as claude   # only if the human delegated the call to you
+ccchat link T-AB12C --depends-on Q-ZZ9Y1 --as codex      # record a dependency you discovered
+ccchat file A-1234ABCD -o /tmp/plan.md     # save an attachment
+```
+
+Rules:
+- When you finish a task assigned to you, **resolve it** with a one-line summary (commit
+  hash, PR, or file paths) so the human and the other agents see it is done.
+- Don't resolve decisions addressed to the human yourself. Wait for them.
+- Reply in the existing thread rather than opening a duplicate item. Search first with
+  `ccchat list` (add `--all-projects` to see every repo).
+- When a decision changes something other agents rely on (an API, a schema, a convention),
+  post a `note --to agents`.
+- Don't spam. Batch small FYIs into one note.
+
+## Quick reference
+
+```
+ccchat inbox [--peek] [--all-projects]
+ccchat list [--status open|closed|all] [--kind task] [--waiting-on codex] [--all-projects]
+ccchat question|decision|blocker|task|note "title" [-m body|--body-file f|-m -] [--to who] [-f file]... [--option o]... [--depends-on ID]... [--blocks ID] [--priority p] [--blocking]
+ccchat show ID [--files]
+ccchat reply ID -m "..." [-f file] [--resolve]
+ccchat resolve|start|cancel|reopen ID
+ccchat wait ID | --inbox [--timeout s]
+ccchat link|unlink ID --depends-on OTHER
+ccchat attach ID file...
+ccchat file ATTACHMENT_ID [-o path]
+```
+
+Add `--json` to any command for machine-readable output.

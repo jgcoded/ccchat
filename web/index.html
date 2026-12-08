@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>ccchat</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-view="inbox">
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--accent)"/><circle cx="10" cy="11" r="3.2" fill="#1a1405"/><circle cx="22" cy="11" r="3.2" fill="#1a1405"/><circle cx="16" cy="22" r="3.2" fill="#1a1405"/><path d="M10 11 16 22 22 11" stroke="#1a1405" stroke-width="2" fill="none"/></svg>
+      <span>ccchat</span>
+    </div>
+    <select id="project" aria-label="Project"></select>
+    <div class="grow"></div>
+    <span id="conn" class="conn" title="connecting"></span>
+    <button class="btn primary" id="newBtn" type="button">+ <span class="hide-sm">New</span></button>
+  </header>
+
+  <main class="app">
+    <section class="pane list" aria-label="Items">
+      <div class="tools">
+        <input id="search" class="search" type="search" placeholder="Search titles, ids, messages…" autocomplete="off">
+        <div class="chips" id="kindChips"></div>
+      </div>
+      <div class="scroll" id="listBody"></div>
+    </section>
+
+    <section class="pane thread" aria-label="Conversation" id="thread"></section>
+
+    <section class="pane side" aria-label="Graph and tasks">
+      <div class="sidetabs">
+        <button class="tab" data-side="graph" type="button">Graph</button>
+        <button class="tab" data-side="tasks" type="button">Tasks</button>
+      </div>
+      <div id="graphPane" class="graphwrap">
+        <canvas id="graph"></canvas>
+        <div class="gtools">
+          <button class="btn small" id="gFit" type="button">Fit</button>
+          <button class="btn small" id="gClosed" type="button">Show done</button>
+          <button class="btn small" id="gPeople" type="button">Show people</button>
+        </div>
+        <div class="legend">
+          <span><i style="background:var(--k-question);border-radius:50%"></i>question</span>
+          <span><i style="background:var(--k-decision);transform:rotate(45deg)"></i>decision</span>
+          <span><i style="background:var(--k-blocker)"></i>blocker</span>
+          <span><i style="background:var(--k-task);border-radius:3px"></i>task</span>
+          <span><i style="background:var(--k-note);border-radius:50%"></i>note</span>
+          <span>→ unblocks</span>
+          <span><i style="border:2px solid var(--accent);background:none;border-radius:50%"></i>needs you</span>
+        </div>
+        <div class="tip hidden" id="gTip"></div>
+      </div>
+      <div id="tasksPane" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
+        <div class="boardtools" id="boardTools"></div>
+        <div class="board" id="board"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar" id="tabbar">
+    <button data-view="inbox" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 13h4l2 3h4l2-3h4M5 5h14l1 8v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5z"/></svg>Inbox<span class="badge hidden" id="tabBadge"></span></button>
+    <button data-view="thread" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H9l-5 4z"/></svg>Chat</button>
+    <button data-view="tasks" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></svg>Tasks</button>
+    <button data-view="graph" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8 8.5 11 16M16.5 8 13 16M8.5 7h7"/></svg>Graph</button>
+  </nav>
+
+  <dialog id="newDlg">
+    <form method="dialog" id="newForm">
+      <h2>New item</h2>
+      <div class="seg" id="newKind"></div>
+      <label class="field">Title<input name="title" required maxlength="300" placeholder="Short and specific"></label>
+      <label class="field">Details (markdown)<textarea name="body" placeholder="Context, links, what you need"></textarea></label>
+      <div class="field">To<div class="seg" id="newTo"></div></div>
+      <div class="field hidden" id="newOptsWrap">Options (one per line)<textarea name="options" placeholder="Option A&#10;Option B"></textarea></div>
+      <div class="row2">
+        <label class="field">Priority<select name="priority"><option>low</option><option selected>normal</option><option>high</option><option>urgent</option></select></label>
+        <label class="field">Project<input name="project" list="projectList" required></label>
+      </div>
+      <label class="field">Depends on<select name="deps" multiple size="4" id="newDeps"></select></label>
+      <label class="field">Files<input type="file" name="files" multiple></label>
+      <datalist id="projectList"></datalist>
+      <div class="dlg-actions">
+        <button class="btn" value="cancel" formnovalidate type="submit">Cancel</button>
+        <button class="btn primary" value="ok" type="submit">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="tokenDlg">
+    <form method="dialog" id="tokenForm">
+      <h2>Sign in</h2>
+      <p class="muted" style="margin:0">This server isn't behind Cloudflare Access (or your Access session expired). Paste the API token, or reload to sign in with Access.</p>
+      <label class="field">API token<input name="token" type="password" autocomplete="current-password"></label>
+      <div class="dlg-actions"><button class="btn" type="button" onclick="location.reload()">Reload</button><button class="btn primary" value="ok">Continue</button></div>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
