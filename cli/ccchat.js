@@ -1621,7 +1621,11 @@ commands.serve = async (ctx) => {
 commands.config = async (ctx, sub, key, ...rest) => {
   const cfg = readConfigFile();
   if (!sub || sub === 'show' || sub === 'get') {
-    if (key) return print(ctx, { [key]: cfg[key] }, String(cfg[key] ?? ''));
+    if (key) {
+      // watchCommands.codex reads inside watchCommands; objects print as JSON
+      const v = key in cfg ? cfg[key] : key.split('.').reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), cfg);
+      return print(ctx, { [key]: v }, v != null && typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v ?? ''));
+    }
     const redacted = Object.fromEntries(Object.entries(cfg).map(([k, v]) => [k, /secret|token/i.test(k) && v ? '••••' + String(v).slice(-4) : v]));
     return print(ctx, redacted, `${dim(configPath())}\n` + JSON.stringify(redacted, null, 2) + '\n\n' + dim('keys:\n' + Object.entries(CONFIG_KEYS).map(([k, v]) => `  ${k.padEnd(20)} ${v}`).join('\n')));
   }

@@ -13,7 +13,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccchat-watch-'));
 // presence.js and store.js read CCCHAT_HOME when called, so set it before using them here
 process.env.CCCHAT_HOME = path.join(tmp, 'unit-home');
 
-const { DEFAULT_TEMPLATES, normalizeTemplate, templateFor, buildArgv, wakePrompt, resolveCommand, needsAgent, busyReason } = await import('../cli/watch.js');
+const { DEFAULT_TEMPLATES, normalizeTemplate, templateFor, buildArgv, wakePrompt, resolveCommand, findStoreApp, needsAgent, busyReason } = await import('../cli/watch.js');
 const P = await import('../cli/presence.js');
 const { Store } = await import('../cli/store.js');
 
@@ -78,6 +78,33 @@ test('resolveCommand: runs .exe directly, unwraps npm .cmd shims to node + scrip
   assert.throws(() => resolveCommand(['other'], { ...opts, read: () => '@echo off\r\nfoo.exe %*' }), /batch file/);
   assert.throws(() => resolveCommand(['missing'], opts), /not found on PATH/);
   assert.deepEqual(resolveCommand(['codex', 'exec'], { platform: 'linux' }), ['codex', 'exec']);
+});
+
+test('resolveCommand: Codex from the Microsoft Store, found where it is installed now, even from an old full path', () => {
+  const dir = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_arm64__2p2nqsd0c76g0';
+  const exe = `${dir}\\app\\resources\\codex.exe`;
+  const asked = [];
+  const run = (cmd) => (asked.push(cmd), `${dir}\r\n`);
+  const exists = (f) => f === exe;
+  assert.equal(findStoreApp('codex', { platform: 'win32', exists, run }), exe);
+  assert.match(asked[0], /^\(Get-AppxPackage -Name 'OpenAI\.Codex' /);
+  assert.equal(findStoreApp('claude', { platform: 'win32', exists, run }), null, 'only apps it knows');
+  assert.equal(findStoreApp('codex', { platform: 'linux', exists, run }), null);
+  assert.equal(findStoreApp('codex', { platform: 'win32', exists, run: () => '' }), null, 'not installed');
+  assert.equal(findStoreApp('codex', { platform: 'win32', exists, run: () => { throw new Error('no powershell'); } }), null);
+  assert.equal(findStoreApp('codex', { platform: 'win32', exists: () => false, run }), null, 'no codex.exe in the package');
+
+  // not on PATH: the Store app
+  const opts = { platform: 'win32', env: { PATH: 'C:\\tools', PATHEXT: '.EXE;.CMD' }, exists, storeApp: (name, o) => findStoreApp(name, { ...o, run }) };
+  assert.deepEqual(resolveCommand(['codex', 'exec', 'hi'], opts), [exe, 'exec', 'hi']);
+  // a full path into a version the app has since moved on from
+  const old = 'C:/Program Files/WindowsApps/OpenAI.Codex_26.1101.1.0_arm64__2p2nqsd0c76g0/app/resources/codex.exe';
+  assert.deepEqual(resolveCommand([old, 'exec'], opts), [exe, 'exec']);
+  // anything else that doesn't exist is still an error, and says so
+  assert.throws(() => resolveCommand(['C:/nope/tool.exe'], opts), /"C:\/nope\/tool\.exe" doesn't exist; fix the path in watchCommands/);
+  const none = { ...opts, storeApp: () => null };
+  assert.throws(() => resolveCommand(['codex'], none), /"codex" not found on PATH, and the Codex app from the Microsoft Store isn't installed/);
+  assert.throws(() => resolveCommand(['missing'], none), /^Error: "missing" not found on PATH; put the full path/);
 });
 
 test('needsAgent: only work waiting on the agent, or answers to what it opened', () => {
@@ -177,6 +204,9 @@ test('watch --once wakes an idle agent in its checkout, once, with no shell, and
   fs.writeFileSync(fake, `import fs from 'node:fs';
 fs.writeFileSync('woke.json', JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), dispatched: process.env.CCCHAT_DISPATCHED, as: process.env.CCCHAT_AS }));\n`);
   await cc(['config', 'set', 'watchCommands.codex', JSON.stringify([process.execPath, fake, '{prompt}', '{items}', '{project}'])]);
+  // config get reads a nested key, and prints objects as JSON
+  assert.deepEqual(JSON.parse(await cc(['config', 'get', 'watchCommands.codex'])), [process.execPath, fake, '{prompt}', '{items}', '{project}']);
+  assert.deepEqual(Object.keys(JSON.parse(await cc(['config', 'get', 'watchCommands']))), ['codex']);
 
   // codex has used ccchat in this checkout before (that is how watch learns where it lives)
   await cc(['inbox', '--as', 'codex']);

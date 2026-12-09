@@ -9,7 +9,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { makeEvent, newMessageId, normalizeId, pingInfo } from '../web/model.js';
 import { homeDir } from './store.js';
 import { sync, subscribe } from './remote.js';
@@ -97,13 +97,55 @@ export function wakePrompt(agent, project, itemIds, pingIds = []) {
   );
 }
 
+// Agent CLIs that also come as a Microsoft Store app. The app puts nothing on PATH and lives in
+// a folder named after its version, so a full path to it breaks on every update.
+export const STORE_APPS = {
+  codex: { package: 'OpenAI.Codex', exe: 'app\\resources\\codex.exe', name: 'the Codex app from the Microsoft Store' },
+};
+
+/**
+ * The executable of `cmd`'s Store app, if it is installed: Windows says where the package is
+ * installed now (the WindowsApps folder itself can't be listed). Null otherwise. The PowerShell
+ * command is fixed; nothing from outside goes into it.
+ */
+export function findStoreApp(cmd, { platform = process.platform, exists = fs.existsSync, run = runPowerShell } = {}) {
+  const app = STORE_APPS[String(cmd).toLowerCase()];
+  if (platform !== 'win32' || !app) return null;
+  let dir;
+  try {
+    dir = String(run(`(Get-AppxPackage -Name '${app.package}' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation`) || '').trim();
+  } catch {
+    return null;
+  }
+  if (!dir) return null;
+  const exe = path.win32.join(dir, app.exe);
+  return exists(exe) ? exe : null;
+}
+
+function runPowerShell(command) {
+  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+    encoding: 'utf8', timeout: 20_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+  });
+}
+
+/** The Store app a full path points into (...\WindowsApps\OpenAI.Codex_<version>_...\app\resources\codex.exe), if any. */
+function storeAppIn(p) {
+  const s = String(p).replace(/\//g, '\\').toLowerCase();
+  return Object.keys(STORE_APPS).find((k) => {
+    const a = STORE_APPS[k];
+    return s.includes(`\\windowsapps\\${a.package.toLowerCase()}_`) && s.endsWith(`\\${a.exe.toLowerCase()}`);
+  }) || null;
+}
+
 /**
  * Resolve argv[0] to something spawn() can run without a shell. On Windows, npm installs CLIs
  * as .cmd shims, which CreateProcess can't run directly (and which Node refuses to spawn
  * without shell: true). We read the shim, find the JavaScript entry it launches, and run that
  * with node. Any other .cmd/.bat is refused: running it would need cmd.exe to parse arguments.
+ * Not on PATH but installed as a Store app (Codex): its current executable. A full path into an
+ * older version of that app (the folder moves on every update) is followed to the current one.
  */
-export function resolveCommand(argv, { platform = process.platform, env = process.env, nodePath = process.execPath, exists = fs.existsSync, read = (f) => fs.readFileSync(f, 'utf8') } = {}) {
+export function resolveCommand(argv, { platform = process.platform, env = process.env, nodePath = process.execPath, exists = fs.existsSync, read = (f) => fs.readFileSync(f, 'utf8'), storeApp = findStoreApp } = {}) {
   const [cmd, ...rest] = argv;
   if (platform !== 'win32') return [cmd, ...rest];
   const exts = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((e) => e.toLowerCase());
@@ -116,7 +158,13 @@ export function resolveCommand(argv, { platform = process.platform, env = proces
     else for (const e of exts) candidates.push(base + e);
   }
   const found = candidates.find((c) => exists(c));
-  if (!found) throw new Error(`"${cmd}" not found on PATH; put the full path in watchCommands`);
+  if (!found) {
+    const name = hasDir ? storeAppIn(cmd) : cmd.toLowerCase().replace(/\.exe$/, '');
+    const store = name ? storeApp(name, { platform, exists }) : null;
+    if (store) return [store, ...rest];
+    if (hasDir) throw new Error(`"${cmd}" doesn't exist; fix the path in watchCommands`);
+    throw new Error(`"${cmd}" not found on PATH${STORE_APPS[name] ? `, and ${STORE_APPS[name].name} isn't installed` : ''}; put the full path in watchCommands`);
+  }
   const ext = path.win32.extname(found).toLowerCase();
   if (ext === '.exe' || ext === '.com') return [found, ...rest];
   if (ext === '.cmd' || ext === '.bat') {

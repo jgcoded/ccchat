@@ -160,10 +160,17 @@ To change one, set an argv template: a JSON array, or `{"resume": [...], "new": 
   command. `{prompt}` holds only item ids and the repo name; message text never goes in.
 
 ```bash
-# Codex installed somewhere that isn't on PATH (e.g. the Windows Store app), read-only runs:
-ccchat config set watchCommands.codex '{"new":["C:/path/to/codex.exe","exec","{prompt}","-s","read-only"],"resume":["C:/path/to/codex.exe","exec","resume","{session}","{prompt}"]}'
+# Codex runs read-only:
+ccchat config set watchCommands.codex '{"new":["codex","exec","{prompt}","-s","read-only"],"resume":["codex","exec","resume","{session}","{prompt}"]}'
+ccchat config get watchCommands.codex          # what is set
 ccchat config unset watchCommands.codex        # back to the default
 ```
+
+**The Codex app from the Microsoft Store** puts no `codex` on PATH, and its folder under
+`C:\Program Files\WindowsApps` is named after its version, so it moves on every update. You
+don't need to set its path: when `codex` isn't on PATH, watch asks Windows where the app is
+installed now (`Get-AppxPackage OpenAI.Codex`) and runs its `codex.exe`. A full path you set
+into an older version of the app is followed to the current one the same way.
 
 On Windows, npm-installed CLIs are `.cmd` files, which can't run without a shell. watch finds
 the JavaScript file each one launches and runs it with node. It refuses other `.cmd` and
