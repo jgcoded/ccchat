@@ -481,7 +481,7 @@ function finishedNote(ctx, it, st) {
   if (nxt) lines.push(dim(`next: ccchat start ${nxt.id} --as ${actor}`));
   else if (!mine.some((i) => i.status === 'in_progress')) {
     lines.push(mine.length ? `None of it can start yet.${lead}` : `Nothing else is assigned to you in ${it.project}.${lead}`);
-    lines.push(dim(`To wait for more work: end your turn (the stop hook keeps listening), or: ccchat wait --inbox --as ${actor}`));
+    lines.push(dim("Don't wait for more: end your turn. Your stop hook hands you what comes next (news, your next ready task, or free work in a plan)."));
   }
   return {
     json: { next: { yours: mine.map((i) => i.id), unblocked: unblocked.map((i) => i.id), told: told } },
@@ -1788,8 +1788,10 @@ RESPOND    ccchat reply ID -m "text" [-f file] [--resolve]
            ccchat link ID --depends-on OTHER | --blocks OTHER       (ccchat unlink ... to remove)
            ccchat attach ID file...
 
-BLOCK      ccchat wait ID [--timeout 300]    returns when someone replies or it is resolved (exit 2 on timeout)
+WAIT       ccchat wait ID [--timeout 300]    returns when someone replies or it is resolved (exit 2 on timeout).
            ccchat wait --inbox [--timeout 300]
+                                             short waits only, while the human is answering: it holds
+                                             your session. Otherwise end your turn; the hooks bring news
 
 PLANS      ccchat plan apply plan.json [--plan ID] [--dry-run]
                                              lay out or update a whole plan: a goal, its items and their
