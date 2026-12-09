@@ -84,6 +84,55 @@ export const withoutPlanTags = (tags) => (tags || []).filter((t) => !/^(plan:|ke
 export const PING_TAG = 'ping';
 export const PING_TEXT = "What's the latest?";
 
+// A decision about how something looks: asked with pictures (`--look -f a.png -f b.png`), and
+// the human can answer "show me first".
+export const LOOK_TAG = 'look';
+export const SHOW_ME_TEXT = 'Show me first: attach a screenshot or mockup of each option (ccchat attach ID shot.png), then ask again.';
+
+// ---------------------------------------------------------------- duplicates
+
+/** What the human gets asked: the kinds the duplicate guard compares. */
+export const ASK_KINDS = ['question', 'decision', 'blocker'];
+const STOP_WORDS = new Set(
+  ('a an and are as at be but by can could do does did for from has have how i if in into is it its me my of on or our per ' +
+    'should so than that the their them then there these this to us was we what when where which who why will with would you your ' +
+    'yes no not ok okay please need needs want go use using get make').split(' '),
+);
+function titleWords(text) {
+  const out = new Set();
+  for (let w of String(text || '').toLowerCase().split(/[^a-z0-9]+/)) {
+    if (!w || STOP_WORDS.has(w) || (w.length < 3 && !/^\d+$/.test(w))) continue;
+    if (w.length > 4 && w.endsWith('s') && !w.endsWith('ss')) w = w.slice(0, -1);
+    out.add(w);
+  }
+  return out;
+}
+
+/**
+ * Open items in `project` that ask much the same as `title`: the title words they share, each
+ * weighted by how rare it is among the project's titles (so "candy level" and "valley level"
+ * don't match on "level"), over the smaller title's weight: two words of three in common is not
+ * enough. Returns [{item, score}], best first.
+ */
+export function similarItems(state, { project, title, kinds = ASK_KINDS, threshold = 0.75 }) {
+  const all = [...state.items.values()].filter((i) => i.project === project);
+  const df = new Map();
+  for (const i of all) for (const w of titleWords(i.title)) df.set(w, (df.get(w) || 0) + 1);
+  const weight = (w) => Math.log(1 + (all.length + 1) / (1 + (df.get(w) || 0)));
+  const total = (ws) => [...ws].reduce((n, w) => n + weight(w), 0);
+  const mine = titleWords(title);
+  const out = [];
+  for (const i of all) {
+    if (i.closed || i.is_ping || i.is_plan || !kinds.includes(i.kind)) continue;
+    const theirs = titleWords(i.title);
+    const shared = [...mine].filter((w) => theirs.has(w));
+    if (shared.length < 2) continue;
+    const score = total(shared) / Math.min(total(mine), total(theirs));
+    if (score >= threshold) out.push({ item: i, score: Math.round(score * 100) / 100 });
+  }
+  return out.sort((a, b) => b.score - a.score);
+}
+
 // ---------------------------------------------------------------- ids
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -151,6 +200,9 @@ export function validateEvent(e) {
       if (d.system != null && typeof d.system !== 'boolean') return 'system must be true or false';
       if (d.seen != null && typeof d.seen !== 'boolean') return 'seen must be true or false';
       if (d.quiet != null && typeof d.quiet !== 'boolean') return 'quiet must be true or false';
+      if (d.progress != null && typeof d.progress !== 'boolean') return 'progress must be true or false';
+      if (d.dispatched != null && typeof d.dispatched !== 'boolean') return 'dispatched must be true or false';
+      if (d.commit != null && !isCommit(d.commit)) return 'commit must be {sha, branch?, subject?}';
       return null;
     case 'edge.add':
     case 'edge.remove':
@@ -169,10 +221,19 @@ export function validateEvent(e) {
       if (d.session_id != null && !isStr(d.session_id, 200)) return 'bad session_id';
       if (d.via != null && !isStr(d.via, 40)) return 'bad via';
       if (d.until != null && !Number.isFinite(d.until)) return 'until must be a number';
+      if (d.branch != null && !isStr(d.branch, 200)) return 'branch too long';
+      if (d.commit != null && !isCommit(d.commit)) return 'commit must be {sha, subject?, ts?}';
       return null;
   }
   return null;
 }
+
+/** {sha, branch?, subject?, ts?}: a commit an agent points at (its last one, or the one that finished a task). */
+function isCommit(c) {
+  return !!c && typeof c === 'object' && isStr(c.sha, 64) && /^[0-9a-f]{4,64}$/i.test(c.sha) &&
+    (c.branch == null || isStr(c.branch, 200)) && (c.subject == null || isStr(c.subject, 300)) && (c.ts == null || Number.isFinite(c.ts));
+}
+const commitOf = (c) => (isCommit(c) ? { sha: c.sha, branch: c.branch || '', subject: c.subject || '', ts: c.ts ?? null } : null);
 
 // ---------------------------------------------------------------- reducer
 
@@ -230,6 +291,9 @@ function applyEvent(s, e) {
         last_speaker: e.actor,
         last_mentions: [],
         reply_to: null,
+        progress: null, // the latest progress line: {by, text, ts}
+        commit: null, // the commit that finished it: {sha, branch, subject}
+        dispatched: d.dispatched === true, // opened by a run `ccchat watch` started
         messages: [],
         attachments: [],
         seq: e._rowid ?? e.seq ?? null,
@@ -273,23 +337,31 @@ function applyEvent(s, e) {
       if (!item) return void s.orphans.push(e);
       // system: bookkeeping such as "woke codex". Shown in the thread, but it is nobody's turn
       // because of it, and it mentions no one.
+      // progress: "ported 3 of 5 files". The item's latest progress line; like a system message it
+      // is never news (wakes nobody) and changes nobody's turn.
       const system = d.system === true;
+      const progress = !system && d.progress === true;
       const m = {
         id: d.id,
         item_id: d.item_id,
         author: e.actor,
         body: d.body || '',
         attachments: d.attachments || [],
-        mentions: system ? [] : parseMentions(d.body, s.actors),
+        mentions: system || progress ? [] : parseMentions(d.body, s.actors),
         system,
+        progress,
+        dispatched: d.dispatched === true, // posted by a run `ccchat watch` started
         seen: system && d.seen === true, // a receipt: the author was shown this item
+        commit: commitOf(d.commit),
         ts: e.ts,
         seq: e._rowid ?? e.seq ?? null,
       };
       s.messages.set(m.id, m);
       item.messages.push(m);
       item.last_activity = Math.max(item.last_activity, e.ts);
-      if (!system) {
+      if (progress && (!item.progress || e.ts >= item.progress.ts)) item.progress = { by: e.actor, text: m.body, ts: e.ts };
+      if (m.commit) item.commit = m.commit;
+      if (!system && !progress) {
         // Answering a mention without mentioning anyone hands the ball back to whoever asked.
         const asked = expandTo(item.last_mentions, item.last_speaker, s.actors);
         item.reply_to = !m.mentions.length && asked.includes(e.actor) && item.last_speaker !== e.actor ? item.last_speaker : null;
@@ -326,6 +398,8 @@ function applyEvent(s, e) {
         session_id: d.session_id || null,
         via: d.via || null,
         until: d.until ?? null,
+        branch: d.branch || '',
+        commit: commitOf(d.commit), // its checkout's last commit when it reported
         ts: e.ts,
       });
       return;
@@ -487,7 +561,7 @@ export function isInvolved(item, actor, actors) {
 
 /** A message that @mentions anyone is addressed to just them. */
 export function messageIsFor(message, actor, actors) {
-  if (!message || message.system) return false;
+  if (!message || message.system || message.progress) return false;
   return !message.mentions?.length || expandTo(message.mentions, null, actors).includes(actor);
 }
 
@@ -559,7 +633,7 @@ export function agentStatus(state, actor, { project = '*', now = Date.now(), rec
   for (const i of items) {
     if (i.from === actor) recent.push({ ts: i.created_at, what: 'opened', item: i });
     if (i.resolved_by === actor && i.resolved_at) recent.push({ ts: i.resolved_at, what: i.status === 'cancelled' ? 'cancelled' : DID[i.kind], item: i });
-    for (const m of i.messages) if (m.author === actor && !m.system) recent.push({ ts: m.ts, what: 'replied on', item: i, body: m.body });
+    for (const m of i.messages) if (m.author === actor && !m.system) recent.push({ ts: m.ts, what: m.progress ? 'progress on' : 'replied on', item: i, body: m.body });
   }
   recent.sort((a, b) => b.ts - a.ts).splice(recentLimit);
   const top = sessions[0] || null;
@@ -572,6 +646,8 @@ export function agentStatus(state, actor, { project = '*', now = Date.now(), rec
     text: top?.text || '',
     project: top?.project || null,
     via: top?.via || null,
+    branch: top?.branch || '',
+    commit: top?.commit || null,
     focus: (focusId && state.items.get(focusId)) || null,
     stale: top?.state === 'working' && now - Math.max(top.ts, lastSeen) > STALE_MS,
     lastSeen,
@@ -651,7 +727,7 @@ export function pingInfo(item) {
     }
   }
   const after = item.messages.filter((m) => m.ts >= askedAt && m.author === agent);
-  const reply = after.filter((m) => !m.system).pop();
+  const reply = after.filter((m) => !m.system && !m.progress).pop();
   const resolved = item.resolved_by === agent && item.resolved_at >= askedAt ? item.resolved_at : null;
   const answeredAt = reply?.ts ?? resolved;
   const answer = reply ? reply.body : resolved ? item.resolution || '' : '';

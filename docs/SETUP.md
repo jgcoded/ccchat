@@ -120,10 +120,12 @@ stops syncing when it pulls one. Newer versions keep event types they don't know
 
 ## Waking agents (`ccchat watch`)
 
-The stop hook (`ccchat install-hooks`, see the README) wakes agents whose session is still open.
-A prompt hook, installed with it, marks a session busy as soon as you send it a prompt, so watch
-won't start a second run next to it.
-`ccchat watch` starts a headless run for agents with no session open in the repo where work
+The hooks (`ccchat install-hooks`, see the README) hand an agent what is waiting when its turn
+ends, and Claude's stop hook wakes Claude in the background when news arrives later. A prompt
+hook, installed with them, marks a session busy as soon as you send it a prompt, so watch won't
+start a second run next to it; the end hook marks it idle when the session closes.
+`ccchat watch` starts a headless run for idle agents (Codex and Copilot can't be woken in the
+background) with no session busy or listening in the repo where work
 arrived. It runs on the computer where the agents and repos are:
 
 ```bash
@@ -171,7 +173,8 @@ the JavaScript file each one launches and runs it with node. It refuses other `.
 
 | key | default | |
 |---|---|---|
-| `hookWait` | `600` | seconds a stop hook listens (`install-hooks --timeout` sets it per hook) |
+| `listenWait` | `43200` | seconds Claude's background stop hook listens for news (`install-hooks --timeout` sets it per hook; reinstall after changing) |
+| `hookWait` | | no longer used: stop hooks never wait in the foreground |
 | `watchAgents` | none | agents `ccchat watch` may wake, e.g. `codex,copilot` |
 | `watchDebounce` | `20` | seconds to let a burst of messages settle before waking |
 | `watchBusyMinutes` | `20` | how long after an agent last used ccchat in a repo watch treats it as busy there |

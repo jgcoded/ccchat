@@ -173,4 +173,8 @@ test('CLI: ping, the agent\'s inbox, the receipt, the answer; watch says why it 
   // `ping all`: every agent that has shown up but you
   const all = await ccJson(home, ['ping', 'all', '--as', 'claude'], repo);
   assert.deepEqual(all.pings.map((p) => p.agent), ['codex']);
+
+  // PowerShell hands node an unquoted codex,claude as one argument: "codex claude"
+  const two = await ccJson(home, ['ping', 'codex claude', '--as', 'me'], repo);
+  assert.deepEqual(two.pings.map((p) => p.agent), ['codex', 'claude']);
 });

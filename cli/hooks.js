@@ -26,23 +26,37 @@
 //          Copilot also runs Stop hooks from a repo's .claude/settings.json, so a Claude hook
 //          has to recognise a Copilot payload and step aside (see detectCaller).
 //
-// The prompt hook (`ccchat hook prompt`) only reports "working" to ccchat when you send the
-// agent a prompt, so your phone shows who is busy. It prints nothing: Claude Code and Codex add
-// a prompt hook's stdout to the prompt. Events: Claude Code and Codex "UserPromptSubmit" (stdin
-// has session_id and cwd), Copilot CLI "userPromptSubmitted" (sessionId, timestamp, cwd).
+// No hook ever waits. A hook that holds the session open would hold what you type, too.
+//   stop    at the end of a turn: hand the agent what is already waiting for it (new activity,
+//           or the next ready task in its queue) and keep it going, else let it stop. Returns
+//           at once. For Claude it also listens: installed with "async" + "asyncRewake", it runs
+//           in the background (you can type as usual) and wakes Claude by exiting 2 with the
+//           news on stderr. Codex and Copilot can't be woken from the background (their docs
+//           say so): `ccchat watch` starts them when news arrives while they are idle.
+//   prompt  you sent the agent a prompt: report "working" (so the phone shows who is busy and
+//           `ccchat watch` won't start a second copy), and, when ccchat has unread news for it,
+//           say so in one line (Claude Code and Codex add a prompt hook's stdout to the prompt).
+//           Events: Claude Code and Codex "UserPromptSubmit", Copilot CLI "userPromptSubmitted".
+//   end     the session closed: it is idle, its background listener stops, and `ccchat watch`
+//           may start it again. Events: "SessionEnd" (Claude Code, Codex), "sessionEnd" (Copilot).
+//           These share a 1.5 s budget in Claude Code and Codex, so the hook does very little.
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const HOOK_AGENTS = ['claude', 'codex', 'copilot'];
-export const DEFAULT_WAIT_SECONDS = 600;
+/** How long Claude's background listener waits for news before it gives up (it blocks nothing). */
+export const DEFAULT_LISTEN_SECONDS = 12 * 3600;
 export const HOOK_TIMEOUT_MARGIN = 60;
-export const PROMPT_HOOK_TIMEOUT = 15;
-export const HOOK_KINDS = ['stop', 'prompt'];
+export const HOOK_TIMEOUTS = { stop: 30, prompt: 15, end: 5 };
+export const HOOK_KINDS = ['stop', 'prompt', 'end'];
+/** Agents whose stop hook can listen in the background and wake them later. */
+export const LISTENS = new Set(['claude']);
 const HOOK_EVENTS = {
   stop: { claude: 'Stop', codex: 'Stop', copilot: 'agentStop' },
   prompt: { claude: 'UserPromptSubmit', codex: 'UserPromptSubmit', copilot: 'userPromptSubmitted' },
+  end: { claude: 'SessionEnd', codex: 'SessionEnd', copilot: 'sessionEnd' },
 };
 export const hookEvent = (agent, kind = 'stop') => HOOK_EVENTS[kind][agent];
 
@@ -116,10 +130,11 @@ export function parseHookInput(raw) {
 
 // ------------------------------------------------------------------ install
 
-export const hookCommand = (agent, kind = 'stop') => `ccchat hook ${kind} --agent ${agent}`;
+export const hookCommand = (agent, kind = 'stop') => `ccchat hook ${kind} --agent ${agent}${kind === 'stop' && LISTENS.has(agent) ? ' --listen' : ''}`;
 const OUR_COMMAND = {
   stop: /\bccchat(\.js|\.cmd|\.ps1)?["']?\s+hook\s+stop\b/,
   prompt: /\bccchat(\.js|\.cmd|\.ps1)?["']?\s+hook\s+prompt\b/,
+  end: /\bccchat(\.js|\.cmd|\.ps1)?["']?\s+hook\s+end\b/,
 };
 const isOurCommand = (s, kind = 'stop') => typeof s === 'string' && OUR_COMMAND[kind].test(s);
 
@@ -137,12 +152,17 @@ export function hookTargets(agent, { global = false, base = process.cwd(), env =
   throw new Error(`unknown agent ${agent}`);
 }
 
-/** The hook entry each tool expects. */
-export function hookEntry(agent, waitSeconds = DEFAULT_WAIT_SECONDS, kind = 'stop') {
-  const prompt = kind === 'prompt';
-  const timeout = prompt ? PROMPT_HOOK_TIMEOUT : Number(waitSeconds) + HOOK_TIMEOUT_MARGIN;
-  const command = hookCommand(agent, kind) + (!prompt && Number(waitSeconds) !== DEFAULT_WAIT_SECONDS ? ` --timeout ${Number(waitSeconds)}` : '');
+/**
+ * The hook entry each tool expects. Claude's stop hook runs in the background ("async") and may
+ * wake Claude later ("asyncRewake"); a Claude Code too old to know those keys runs it in the
+ * foreground instead, where exit 2 still hands Claude the news (it just holds the session then).
+ */
+export function hookEntry(agent, kind = 'stop', { listenSeconds = DEFAULT_LISTEN_SECONDS } = {}) {
+  const listens = kind === 'stop' && LISTENS.has(agent);
+  const timeout = listens ? Number(listenSeconds) + HOOK_TIMEOUT_MARGIN : HOOK_TIMEOUTS[kind];
+  const command = hookCommand(agent, kind) + (listens && Number(listenSeconds) !== DEFAULT_LISTEN_SECONDS ? ` --timeout ${Number(listenSeconds)}` : '');
   if (agent === 'copilot') return { type: 'command', bash: command, powershell: command, timeoutSec: timeout };
+  if (listens) return { type: 'command', command, async: true, asyncRewake: true, timeout };
   return { type: 'command', command, timeout };
 }
 
@@ -152,9 +172,9 @@ const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
  * Merge our stop (or prompt) hook into an existing config object. Never removes or reorders
  * anything that isn't ours. Returns { config, action: 'added' | 'updated' | 'unchanged' | 'removed' | 'absent' }.
  */
-export function mergeHookConfig(agent, existing, { waitSeconds = DEFAULT_WAIT_SECONDS, remove = false, kind = 'stop' } = {}) {
+export function mergeHookConfig(agent, existing, { listenSeconds = DEFAULT_LISTEN_SECONDS, remove = false, kind = 'stop' } = {}) {
   const config = structuredClone(existing && typeof existing === 'object' ? existing : {});
-  const entry = hookEntry(agent, waitSeconds, kind);
+  const entry = hookEntry(agent, kind, { listenSeconds });
   const event = hookEvent(agent, kind);
   const ours = (s) => isOurCommand(s, kind);
   if (agent === 'copilot' && config.version === undefined && !remove) config.version = 1;
@@ -193,6 +213,7 @@ export function mergeHookConfig(agent, existing, { waitSeconds = DEFAULT_WAIT_SE
     const cur = found.hi === null ? list[found.gi] : list[found.gi].hooks[found.hi];
     // keep any extra fields the user added (statusMessage, cwd, env...), refresh ours
     const next = { ...cur, ...entry };
+    if (!entry.async) for (const k of ['async', 'asyncRewake']) delete next[k];
     if (sameJson(cur, next)) return { config: existing, action: 'unchanged', event };
     if (found.hi === null) list[found.gi] = next;
     else list[found.gi].hooks[found.hi] = next;
@@ -222,10 +243,10 @@ export function readJsonConfig(file) {
 }
 
 /** Install (or remove) one hook (stop or prompt) for one agent. Writes only when something changed. */
-export function installHook(agent, { global = false, base, waitSeconds = DEFAULT_WAIT_SECONDS, remove = false, dryRun = false, env, kind = 'stop' } = {}) {
+export function installHook(agent, { global = false, base, listenSeconds = DEFAULT_LISTEN_SECONDS, remove = false, dryRun = false, env, kind = 'stop' } = {}) {
   const file = hookTargets(agent, { global, base, env });
   const before = readJsonConfig(file);
-  const { config, action, event } = mergeHookConfig(agent, before, { waitSeconds, remove, kind });
+  const { config, action, event } = mergeHookConfig(agent, before, { listenSeconds, remove, kind });
   if (action === 'removed' && agent === 'copilot' && !config.hooks) {
     // the whole file was ours
     if (!dryRun) fs.rmSync(file, { force: true });
@@ -235,7 +256,7 @@ export function installHook(agent, { global = false, base, waitSeconds = DEFAULT
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
   }
-  return { agent, kind, file, action, event, entry: hookEntry(agent, waitSeconds, kind) };
+  return { agent, kind, file, action, event, entry: hookEntry(agent, kind, { listenSeconds }) };
 }
 
 /** Is the hook installed for this agent? Checks the repo file and the global one. */
@@ -255,7 +276,12 @@ export function hookStatus(agent, { base, env, kind = 'stop' } = {}) {
     for (const g of list) {
       const handlers = Array.isArray(g?.hooks) ? g.hooks : [g];
       const h = handlers.find((x) => [x?.command, x?.bash, x?.powershell].some((s) => isOurCommand(s, kind)));
-      if (h) where.push({ file, global, timeout: h.timeout ?? h.timeoutSec ?? null });
+      if (h) {
+        const command = h.command || h.powershell || h.bash || '';
+        // An old stop hook that waits in the foreground (before ccchat 0.2): reinstall to fix.
+        const current = kind !== 'stop' || (LISTENS.has(agent) ? h.async === true && h.asyncRewake === true : !/--timeout/.test(command) && Number(h.timeout ?? h.timeoutSec) <= HOOK_TIMEOUTS.stop);
+        where.push({ file, global, timeout: h.timeout ?? h.timeoutSec ?? null, background: h.async === true, current });
+      }
     }
   }
   return where;

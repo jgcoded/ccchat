@@ -1,7 +1,7 @@
 import {
   KINDS, HUMAN, AGENTS, CLOSED, PRIORITIES, buildState, makeEvent, newItemId, newMessageId, newAttachmentId,
   byImpact, age, statusLabel, expandTo, parseMentions, agentNames, agentStatus, AGENT_STATE_LABELS,
-  ownersOf, plansOf, planStatus, pingEvents, pingInfo, pingsFor, pingProject, pingHint,
+  ownersOf, plansOf, planStatus, pingEvents, pingInfo, pingsFor, pingProject, pingHint, LOOK_TAG, SHOW_ME_TEXT,
 } from './model.js';
 import { markdown, esc } from './md.js';
 import { Graph } from './graph.js';
@@ -257,12 +257,16 @@ function card(i) {
   if (i.is_blocked && !i.is_plan) pills.push(`<span class="pill warn">blocked by ${i.blocked_by.map(esc).join(', ')}</span>`);
   pills.push(planPill(i));
   if (i.is_ping) pills.push(pingPill(i));
-  if (i.messages.length) pills.push(`<span class="pill">${i.messages.length} 💬</span>`);
+  if (i.tags.includes(LOOK_TAG) && !i.closed) pills.push(`<span class="pill look" title="A choice about how something looks: pictures attached">🖼 look</span>`);
+  if (i.commit && i.status === 'resolved') pills.push(commitPill(i.commit));
+  const talk = i.messages.filter((m) => !m.progress).length;
+  if (talk) pills.push(`<span class="pill">${talk} 💬</span>`);
   if (i.attachments.length) pills.push(`<span class="pill">${i.attachments.length} 📎</span>`);
   if (S.project === '*') pills.push(`<span class="pill proj">${esc(i.project)}</span>`);
   return `<button class="card${i.id === S.selected ? ' sel' : ''}${needsMe(i) ? ' you' : ''}${i.closed ? ' closed' : ''}" data-id="${i.id}" type="button">
     <div class="r1">${isUnread(i) ? '<span class="unread"></span>' : ''}${kindTag(i.kind)}<span class="id">${i.id}</span>${i.closed ? `<span>· ${statusLabel(i)}</span>` : ''}<span class="age">${age(i.last_activity)}</span></div>
     <div class="title">${esc(i.title)}</div>
+    ${i.progress && !i.closed ? `<div class="prog">▸ ${esc(i.progress.text)} <span class="muted">· ${esc(i.progress.by)} ${age(i.progress.ts)} ago</span></div>` : ''}
     <div class="r3">${av(i.from)}<span class="arrow">→</span>${to.map((a) => av(a)).join('')}${pills.join('')}</div>
   </button>`;
 }
@@ -376,6 +380,8 @@ function renderThread() {
   if (!i.closed) {
     if (i.kind === 'task' && i.status !== 'in_progress') actions.push(`<button class="btn small" data-act="start" type="button">▶ Start</button>`);
     if (!i.options.length) actions.push(`<button class="btn small ok" data-act="resolve" type="button">✓ ${k.verb === 'Acknowledge' ? 'Acknowledge' : 'Mark ' + k.done.toLowerCase()}</button>`);
+    // a choice you'd rather see than read about: ask for pictures of each option
+    if ((i.kind === 'decision' || i.kind === 'question') && needsMe(i) && i.from !== HUMAN) actions.push(`<button class="btn small" data-act="showme" type="button" title="Ask ${esc(i.from)} for a screenshot or mockup of each option">🖼 Show me first</button>`);
     actions.push(`<button class="btn small danger" data-act="cancel" type="button">Cancel</button>`);
   } else actions.push(`<button class="btn small" data-act="reopen" type="button">↺ Reopen</button>`);
   actions.push(`<button class="btn small" data-act="edit" type="button">${S.editing ? 'Done editing' : '✎ Edit'}</button>`);
@@ -385,6 +391,8 @@ function renderThread() {
     <h1>${esc(i.title)}</h1>
     <div class="meta">${av(i.from)} <b>${esc(i.from)}</b> → ${to.map((a) => av(a) + ' ' + esc(a)).join(', ') || '—'} · <span class="pill proj">${esc(i.project)}${i.branch ? ' @ ' + esc(i.branch) : ''}</span> · ${age(i.created_at)} ago</div>
     ${i.depends_on.length || i.dependents.length ? `<div class="deps">${i.depends_on.length ? `<span class="muted">Needs</span> ${i.depends_on.map((d) => ref(d) + (S.editing ? `<button class="x" data-undep="${d}" type="button" title="remove">×</button>` : '')).join(' ')}` : ''}${i.dependents.length ? `<span class="muted" style="margin-left:6px">Unblocks</span> ${i.dependents.map(ref).join(' ')}` : ''}</div>` : ''}
+    ${i.commit ? `<div class="commitline">${i.status === 'resolved' ? '<span class="pill commit ok">✓ ready to merge</span>' : ''}<code>${esc(i.commit.sha.slice(0, 9))}</code>${i.commit.branch ? ` on <b>${esc(i.commit.branch)}</b>` : ''}${i.commit.subject ? ` <span class="muted">· ${esc(i.commit.subject)}</span>` : ''}</div>` : ''}
+    ${i.progress && !i.closed ? `<div class="prog">▸ ${esc(i.progress.text)} <span class="muted">· ${esc(i.progress.by)} ${age(i.progress.ts)} ago</span></div>` : ''}
     <div class="actions">${actions.join('')}</div>
     ${S.editing ? editPanel(i) : ''}`;
 
@@ -401,14 +409,21 @@ function renderThread() {
         : custom ? `<button class="opt own chosen" type="button" disabled><span class="n">✎</span><span>${esc(i.resolution)}</span></button>` : ''
     }${!i.closed && !own ? '<div class="muted" style="font-size:12px">Anything typed in the reply box is added as your reasoning.</div>' : ''}</div>`);
   }
+  // progress lines are one-liners; past the last three they fold into a count
+  const progress = i.messages.filter((m) => m.progress);
+  const folded = new Set(S.allProgress === i.id ? [] : progress.slice(0, -3));
   const timeline = [
-    ...i.messages.map((m) => ({
+    // the commit note is the header's commit line already
+    ...i.messages.filter((m) => !folded.has(m) && !(m.system && m.commit)).map((m) => ({
       ts: m.ts,
-      html: m.system
-        ? `<div class="sys">${esc(m.body)} <span class="muted">· ${age(m.ts)} ago</span></div>`
-        : bubble(m.author, m.ts, m.body, m.attachments.map((id) => st.attachments.get(id)).filter(Boolean)),
+      html: m.progress
+        ? `<div class="sys prog">▸ <b>${esc(m.author)}</b>: ${esc(m.body)} <span class="muted">· ${age(m.ts)} ago</span></div>`
+        : m.system
+          ? `<div class="sys">${esc(m.body)} <span class="muted">· ${age(m.ts)} ago</span></div>`
+          : bubble(m.author, m.ts, m.body, m.attachments.map((id) => st.attachments.get(id)).filter(Boolean), false, '', m.dispatched),
     })),
   ];
+  if (folded.size) timeline.push({ ts: [...folded].at(-1).ts, html: `<button class="sys prog more" data-act="allprogress" type="button">▸ ${folded.size} earlier progress update${folded.size === 1 ? '' : 's'} · show</button>` });
   if (i.closed) timeline.push({ ts: i.resolved_at, html: `<div class="sys ${i.status === 'resolved' ? 'ok' : ''}">${i.status === 'resolved' ? '✓' : '✕'} ${statusLabel(i)} by <b>${esc(i.resolved_by)}</b> ${age(i.resolved_at)} ago${i.resolution && i.resolution !== k.done ? `: ${esc(i.resolution)}` : ''}</div>` });
   timeline.sort((a, b) => a.ts - b.ts);
   parts.push(...timeline.map((x) => x.html));
@@ -460,12 +475,12 @@ function dependsOn(item, targetId, seen = new Set()) {
   return item.depends_on.some((d) => d === targetId || dependsOn(S.st.items.get(d), targetId, seen));
 }
 
-function bubble(author, ts, body, files = [], isBody = false, kind = '') {
+function bubble(author, ts, body, files = [], isBody = false, kind = '', dispatched = false) {
   const mine = author === HUMAN;
   const shots = files.filter(isImage);
   const others = files.filter((a) => !isImage(a));
   return `<div class="msg${mine ? ' mine' : ''}${isBody ? ' body' : ''}">${av(author, true)}<div class="bubble" ${isBody ? `style="--kc:var(--k-${kind})"` : ''}>
-    <div class="who"><b>${esc(author)}</b><span>${age(ts)} ago</span></div>
+    <div class="who"><b>${esc(author)}</b><span>${age(ts)} ago</span>${dispatched ? '<span class="pill watch" title="Posted from a run ccchat watch started, not from a session you have open">⏰ watch run</span>' : ''}</div>
     ${markdown(body)}
     ${shots.length ? `<div class="shots">${shots.map(shotCard).join('')}</div>` : ''}
     ${others.length ? `<div class="files">${others.map(fileCard).join('')}</div>` : ''}
@@ -763,6 +778,7 @@ function agentCard(a) {
   return `<article class="agent ${a.state}${a.needsYou.length ? ' needs' : ''}">
     <header>${av(a.actor, true)}<div class="who"><b>${esc(a.actor)}</b>${stateBadge(a)}${a.since ? `<span class="muted">${age(a.since)}</span>` : ''}${a.stale ? `<span class="pill warn" title="No news from it since">quiet ${age(Math.max(a.since, a.lastSeen))}</span>` : ''}</div>${S.project === '*' && a.project ? `<span class="pill proj">${esc(a.project)}</span>` : ''}<button class="btn small pingbtn" data-ping="${esc(a.actor)}" type="button" title="Ask ${esc(a.actor)} what's going on">📣 Ping</button></header>
     ${line ? `<p class="aline">${line}</p>` : ''}
+    ${a.branch || a.commit ? `<div class="abranch" title="Its checkout, as of its last status">⎇ <b>${esc(a.branch || '(no branch)')}</b>${a.commit ? ` · <code>${esc(a.commit.sha.slice(0, 7))}</code> ${esc(a.commit.subject)}${a.commit.ts ? ` <span class="muted">· ${age(a.commit.ts)} ago</span>` : ''}` : ''}</div>` : ''}
     ${pingBlock(a)}
     ${focus ? `<div class="afocus"><span class="lbl">On</span>${agentRow(focus, a.project)}</div>` : ''}
     ${group('Needs you', a.needsYou, 'you')}
@@ -910,7 +926,19 @@ async function act(name, i) {
       if (text) return sendReply(true);
       return update(i, { status: 'resolved', resolution: KINDS[i.kind].done });
     }
+    case 'showme': {
+      const why = $('#reply').value.trim();
+      $('#reply').value = '';
+      S.drafts.delete(i.id);
+      return post([makeEvent(HUMAN, 'message.add', { id: newMessageId(), item_id: i.id, body: `@${i.from} ${SHOW_ME_TEXT}${why ? `\n\n${why}` : ''}` })]);
+    }
+    case 'allprogress': S.allProgress = i.id; return render();
   }
+}
+
+/** On a resolved item's card: the commit that did it, ready to merge. */
+function commitPill(c) {
+  return `<span class="pill commit ok" title="${esc(c.sha)}${c.branch ? ' on ' + esc(c.branch) : ''}${c.subject ? ': ' + esc(c.subject) : ''}">✓ ${esc(c.sha.slice(0, 7))} · ready to merge</span>`;
 }
 
 // ------------------------------------------------------------------ new item dialog

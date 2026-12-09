@@ -161,6 +161,16 @@ header.top {
 .pill.hi { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
 .pill.proj { font-family: var(--mono); font-size: 10.5px; }
 .pill.plan { color: var(--k-task); background: color-mix(in srgb, var(--k-task) 13%, transparent); text-decoration: none; }
+.pill.look { color: var(--k-question); background: color-mix(in srgb, var(--k-question) 13%, transparent); }
+.pill.commit { font-family: var(--mono); font-size: 10.5px; }
+.pill.commit.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); }
+.pill.watch { font-size: 10.5px; }
+.prog { font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
+.card .prog { margin: -2px 0 5px; }
+.commitline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+.commitline code, .abranch code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.abranch { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.abranch b { color: var(--text); font-weight: 550; }
 a.pill.plan:hover { text-decoration: underline; }
 
 /* a plan's goal: progress and what's next */
@@ -216,6 +226,9 @@ a.pill.plan:hover { text-decoration: underline; }
 .bubble li.task { list-style: none; margin-left: -1.2em; }
 .sys { align-self: center; font-size: 12.5px; color: var(--muted); background: var(--bg3); padding: 4px 12px; border-radius: 999px; text-align: center; max-width: 90%; }
 .sys.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.sys.prog { background: transparent; color: var(--muted); padding: 0 12px; border-radius: 0; }
+.sys.prog b { color: var(--text); font-weight: 550; }
+button.sys.prog.more { border: 0; font: inherit; font-size: 12px; cursor: pointer; text-decoration: underline dotted; }
 .files { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 /* screenshots and other images, inline in the chat */
 .shots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }

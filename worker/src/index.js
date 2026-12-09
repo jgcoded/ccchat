@@ -196,8 +196,9 @@ export class Room extends DurableObject {
     if (e.type === 'item.create') {
       this.sql.exec('INSERT OR IGNORE INTO items_idx (id, kind, title, from_actor, to_json, priority, last_speaker) VALUES (?, ?, ?, ?, ?, ?, ?)',
         d.id, d.kind, d.title, e.actor, JSON.stringify(d.to || []), d.priority || 'normal', e.actor);
-    } else if (e.type === 'message.add' && !d.system) {
+    } else if (e.type === 'message.add' && !d.system && !d.progress) {
       // same rule as web/model.js: answering a mention without mentioning anyone goes back to the asker
+      // (progress lines don't take a turn)
       const it = this.sql.exec('SELECT last_speaker, last_mentions_json FROM items_idx WHERE id = ?', d.item_id).toArray()[0];
       if (!it) return;
       const mentions = parseMentions(d.body);
@@ -240,6 +241,8 @@ export class Room extends DurableObject {
       const d = e.data;
       // bookkeeping you can see in the thread but needn't be buzzed for ("codex has seen this")
       if (e.type === 'message.add' && d.system && d.quiet) continue;
+      // progress lines ("ported 3 of 5") show on the item; they buzz nobody
+      if (e.type === 'message.add' && d.progress) continue;
       const itemId = d.item_id || d.id;
       const it = this.sql.exec('SELECT * FROM items_idx WHERE id = ?', itemId).toArray()[0];
       if (!it) continue;

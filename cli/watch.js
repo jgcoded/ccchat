@@ -224,9 +224,10 @@ export class Watcher {
     const lockFile = dispatchLockFile(agent, project);
     const held = readLock(lockFile);
     if (this.children.has(key) || (held && pidAlive(held.pid))) return this.once(key + 'running', { agent, project, action: 'skip', why: 'a run started by watch is still going' });
-    const repo = this.store.reposFor(project, agent).find((r) => fs.existsSync(r.path));
+    // Only ever in a folder the agent itself works in: never another agent's checkout.
+    const repo = this.store.reposFor(project, agent).find((r) => r.actor === agent && fs.existsSync(r.path));
     if (!repo) {
-      return this.once(key + 'norepo', { agent, project, action: 'skip', why: `no known checkout of ${project} on this machine (run any ccchat command there as ${agent} once)` });
+      return this.once(key + 'norepo', { agent, project, action: 'skip', why: `no checkout of ${project} where ${agent} has run ccchat on this machine (watch starts an agent only in its own folder; run any ccchat command there as ${agent} once)` });
     }
     const session = this.store.reposFor(project, agent).find((r) => r.actor === agent && r.path === repo.path && r.session_id)?.session_id || null;
     const itemIds = relevant.map((a) => a.item.id);
@@ -249,7 +250,7 @@ export class Watcher {
     this.pending.delete(key);
     try {
       this.start(key, lockFile, decision);
-      this.note(agent, relevant, `⏰ woke ${agent}: no ${agent} session was open here, so ccchat watch started one (${mode === 'resume' ? 'resuming its last session' : 'new session'}) in ${repo.path}.`);
+      this.note(agent, relevant, `⏰ woke ${agent}: it was idle, so ccchat watch ${mode === 'resume' ? 'resumed its last session' : 'started a new session'} in ${repo.path}. What that run posts is marked as such.`);
       this.status(agent, project, 'working', { text: `Started by ccchat watch for ${itemIds.slice(0, 3).join(', ')}`, item_id: itemIds[0] });
     } catch (err) {
       releaseLock(lockFile);

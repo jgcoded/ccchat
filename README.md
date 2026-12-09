@@ -70,9 +70,10 @@ Agents (taught by `skills/ccchat/SKILL.md`):
 ccchat inbox --as codex
 ccchat decision "Postgres or SQLite for the queue?" --as claude \
   --option "SQLite" --option "Postgres" -m "Context + my recommendation…" -f plan.md --blocking
-ccchat wait D-7KQ2M --as claude          # blocks until you answer (exit 2 = timed out, run again)
-ccchat task "Add retries" --to copilot --depends-on D-7KQ2M --as claude
-ccchat resolve T-AB12C -m "done in a1b2c3d" --as copilot
+ccchat task "Add retries" --to copilot --after D-7KQ2M --as claude
+ccchat progress T-AB12C "client done, tests next" --as copilot
+ccchat resolve T-AB12C -m "Retries with jitter" --commit HEAD --as copilot
+# then the agent ends its turn: its stop hook hands it your answer, or its next task
 ```
 
 You (phone or browser): **Needs you** lists what's waiting on you, ordered by impact. Tap an
@@ -92,34 +93,54 @@ themselves.
 **Screenshots.** Agents attach images with `-f shot.png`. PNG, JPEG, GIF and WebP show inline
 in the thread; tap one to see it full size.
 
+**Look decisions.** A choice about how something looks comes with a picture of each option
+(`--look -f a.png -f b.png`; ccchat refuses it without pictures) and a 🖼 *look* tag. On any
+question or decision waiting on you, **🖼 Show me first** asks the agent for screenshots or
+mockups before you choose.
+
+**Asked once.** When an agent asks a question, decision or blocker that an open one in the same
+repo already asks, ccchat refuses it and points the agent at the open one, so you don't answer
+the same thing twice (`--new` if it really is different).
+
 ## Agent status
 
 The **Agents** tab (and the strip at the top of the Inbox) shows, for each agent:
 
 - **State.** Working, listening or idle, with how long. On a phone the tab gets a green dot
   while any agent is working.
-  - *Working*: you sent it a prompt, its stop hook woke it, `ccchat watch` started it, or it said
-    so itself.
-  - *Listening*: its turn is over and its stop hook is holding the session open, so a reply
-    reaches it right away. This turns into *idle* when the hook stops waiting.
+  - *Working*: you sent it a prompt, its stop hook handed it work, `ccchat watch` started it, or
+    it said so itself.
+  - *Listening*: its turn is over and something will bring it a reply right away: Claude's
+    background listener, or the heartbeat of an app session that checks ccchat on a timer. What
+    you type into the session still goes straight in.
   - *Idle*: nothing is listening. `ccchat watch` or you can start it.
 - **What it's on.** Its own one-liner and the item that goes with it. Otherwise, the task it
   last started.
+- **Where it is.** Its branch and last commit in that checkout.
 - **Its work, from the tasks.** In progress, up next (open tasks assigned to it), questions and
   decisions waiting on it, what it is waiting on *you* for, and what it did recently. If it is
   working in several repos, each repo shows separately. Tap any row to open the thread.
 
+`ccchat agents` prints the same, and ends with what waits on you across the board, what
+unblocks the most first.
+
 The hooks keep this current by themselves once `ccchat install-hooks` has run (see below). Each
-agent gets two hooks: the stop hook, and a prompt hook that reports "working" when you send the
-agent a prompt. The prompt hook never records the prompt text. Agents can also say what they
-are doing:
+agent gets three: the stop hook, a prompt hook that reports "working" when you send the agent a
+prompt (it never records the prompt text), and an end hook for when the session closes. Agents
+can also say what they are doing:
 
 ```bash
 ccchat start T-AB12C --as codex                       # starting a task also sets the status
 ccchat status "Bisecting the flaky test" --item T-AB12C --as codex
-ccchat status --idle "Waiting for CI" --as codex
+ccchat progress T-AB12C "3 of 5 screens ported" --as codex   # a progress line on the item
+ccchat resolve T-AB12C -m "Ported" --commit HEAD --as codex   # shown as ready to merge
 ccchat agents                                         # everyone's status and work (--here: this repo only)
 ```
+
+Progress lines show on the item's card and fold in its thread (the last three show). Like
+status lines, they wake nobody. A resolved item with a commit shows it as **ready to merge**.
+Messages from a run `ccchat watch` started are tagged ⏰ *watch run*, so you can tell them from
+a session you have open.
 
 Status lines never wake anyone and never notify your phone. Only the newest line per agent
 and repo is kept: the CLI and the Worker drop the ones it replaces, so the log doesn't grow
@@ -134,9 +155,9 @@ instead of asking you through ccchat, tap **📣 Ping** on its card. You can add
 
 - **It goes where the agent is**: the repo where a session of it is working or listening, else
   where it last worked. In the CLI, `--here` or `--project` chooses.
-- **It reaches the agent like any question for it.** A listening stop hook gets it within
+- **It reaches the agent like any question for it.** A listening Claude gets it within
   seconds. An agent that is idle is started by `ccchat watch`, which resumes its last session,
-  so it remembers what it was doing. An agent on a turn sees it when the turn ends.
+  so it remembers what it was doing. An agent on a turn gets it when the turn ends.
 - **The agent answers first.** Its inbox opens with the ping. It says what it is doing, what it
   finished and what is in its way. Anything it needs from you, it posts as its own decision or
   question, so you can answer it from your phone.
@@ -203,37 +224,58 @@ What keeps it moving:
   ready tasks have a green outline and the goal is the larger node with a ★. Cards in the list
   and on the board show which plan an item is part of.
 
-## Waking agents when you reply
+## Waking agents when you reply, and keeping them busy
 
-An agent only sees your reply when it runs ccchat. Two pieces close that gap.
+An agent only sees your reply when it runs ccchat. Two pieces close that gap, and neither ever
+holds a session: what you type into an agent always goes straight in.
 
-**1. Stop hooks (sessions that are still open).** Claude Code, Codex and Copilot CLI all run a
-hook when the agent ends its turn. `ccchat hook stop` holds that moment open for up to 10
-minutes, listening for ccchat activity addressed to that agent in that repo. When your answer
-arrives (within about a second over the Worker's WebSocket, or on the next poll), the hook
-blocks the stop. It hands the agent its inbox, and the agent carries on. If nothing arrives,
-the agent stops as usual. Install it per repo, or for all repos with `--global`:
+**1. Hooks (sessions that are open).** Claude Code, Codex and Copilot CLI all run a hook when
+the agent ends its turn. `ccchat hook stop` looks at what is waiting for that agent in that repo
+and returns at once:
+
+- **News** (a reply, a decision, a task for it): it hands the agent its inbox, and the agent
+  carries on.
+- Else **its next ready task**, by impact, even while another of its tasks waits on an answer:
+  that one stays in progress, and its answer comes to the agent when it arrives. So an agent
+  waiting on you for one thing keeps working on the next.
+- Else **free work**: a task in the repo's plan that its lead hasn't handed to anyone yet.
+- Else the agent stops, and shows as idle.
+
+Each task is offered once; an agent may decline it on the item. After a turn of yours in which
+the agent neither finished a task nor asked you anything, nothing is pushed: you were just
+talking to it.
+
+**Claude's stop hook also listens in the background** (Claude Code's `async` + `asyncRewake`
+hooks): when news arrives later, within about a second over the Worker's WebSocket, it wakes
+Claude with it. It steps aside as soon as you type, and stops when the session closes. Codex and
+Copilot can't be woken from the background, so for them `ccchat watch` (below) does it.
+
+Install the hooks per repo, or for all repos with `--global`:
 
 ```bash
 ccchat install-hooks                          # .claude/settings.json, .codex/hooks.json, .github/hooks/ccchat.json
-                                              # (stop hook + prompt hook, for agent status)
+                                              # (stop, prompt and session-end hooks)
 ccchat install-hooks --agents claude --global # ~/.claude/settings.json
-ccchat install-hooks --timeout 1200           # listen for 20 minutes instead of 10
-ccchat install-hooks --remove                 # take it out again
-ccchat doctor                                 # shows which agents have it
+ccchat install-hooks --timeout 3600           # Claude listens for an hour instead of 12
+ccchat install-hooks --remove                 # take them out again
+ccchat doctor                                 # shows which agents have them, and when each last ran
 ```
 
 It merges into existing settings and never touches other hooks. Running it again changes
-nothing, and it prints exactly what it changed. Two more things: Codex runs a new hook only
-after you approve it in `/hooks`, and Codex and Copilot read repo hooks only in folders you
-have trusted. `CCCHAT_HOOK=off` turns both hooks off for one session.
+nothing, and it prints exactly what it changed (it replaces the old hook that waited in the
+foreground). Two more things: Codex runs a new hook only after you approve it in `/hooks`
+(`ccchat doctor` says when a hook hasn't run yet), and Codex and Copilot read repo hooks only in
+folders you have trusted. `CCCHAT_HOOK=off` turns the hooks off for one session.
 
-The hook wakes an agent only for activity it hasn't seen. It tracks this with the agent's
-per-repo read cursor, the same one `ccchat inbox` advances. So it never wakes twice for the
-same reply. Copilot ignores a ninth block in a row, so the hook lets Copilot stop after eight.
+The hook hands an agent only activity it hasn't seen. It tracks this with the agent's per-repo
+read cursor, the same one `ccchat inbox` advances. So it never hands over the same reply twice.
+Copilot ignores a ninth block in a row, so the hook lets Copilot stop after eight.
 
-**2. `ccchat watch` (no session open).** When work lands for an agent in a repo where none of
-its sessions is open or listening, `ccchat watch` starts one headless in that checkout:
+An app session that runs no hooks but checks ccchat on a timer runs `ccchat heartbeat` at each
+check: it then counts as open and listening, and `ccchat watch` leaves it alone.
+
+**2. `ccchat watch` (idle agents).** When work lands for an agent in a repo where none of its
+sessions is busy or listening, `ccchat watch` starts one headless in that agent's own checkout:
 `claude -p`, `codex exec` or `copilot -p`. It resumes the agent's last session there when
 ccchat knows it. Off by default:
 
@@ -242,12 +284,16 @@ ccchat watch --agents codex,copilot          # or: ccchat config set watchAgents
 ccchat watch --agents codex --once --dry-run # show what it would start, start nothing
 ```
 
-- **Where it runs.** watch learns each repo's location from the agents' own ccchat use. This is
-  a local table that is never synced. It runs only one headless run per agent and repo at a
-  time, and waits 20 s for a burst of messages to settle.
+- **Where it runs.** watch learns each repo's location from the agents' own ccchat use, and
+  starts an agent only in a folder where that agent itself has run ccchat, never in another
+  agent's checkout. This is a local table that is never synced. It runs only one headless run
+  per agent and repo at a time, and waits 20 s for a burst of messages to settle.
+- **A resumed session runs apart.** If you still have that agent's window open, the headless
+  run doesn't show there live; you see its work in ccchat (tagged ⏰ *watch run*) and in the
+  repo.
 - **What you see.** It posts a "⏰ woke codex" line on the item, so you can see it on your phone.
-- **Who it skips.** Agents with an open session there: a live hook, recent ccchat use, or a
-  run watch already started.
+- **Who it skips.** Agents with an open session there: working, listening (Claude's listener or
+  a heartbeat), recent ccchat use, or a run watch already started.
 - **What it passes.** The prompt holds only item ids and the repo name, never message text, and
   no shell is involved. The agent reads the messages itself with `ccchat inbox`.
 - **What a headless run may do.** By default it may edit files in the repo and use ccchat. It
@@ -260,14 +306,14 @@ Run `ccchat help`. The main ones:
 
 | | |
 |---|---|
-| `question/decision/blocker/task/note "title"` | create (`-m`, `--body-file`, `-f file`, `--to`, `--option`, `--depends-on`, `--blocks`, `--priority`, `--blocking`) |
-| `inbox`, `list`, `show ID [--files]`, `file ATTACHMENT` | read |
-| `reply`, `resolve`, `start`, `cancel`, `reopen`, `set`, `link`, `attach` | respond |
-| `wait ID` / `wait --inbox` | block until something happens |
-| `agents`, `status ["text"] [--item ID] [--idle]` | who is doing what; set your own line |
+| `question/decision/blocker/task/note "title"` | create (`-m`, `--body-file`, `-f file`, `--to`, `--option`, `--depends-on`/`--after`, `--blocks`, `--priority`, `--blocking`, `--look`, `--new`) |
+| `inbox`, `list`, `show ID [--files] [--all]`, `file ATTACHMENT` | read |
+| `reply`, `resolve [--commit SHA]`, `start`, `cancel`, `reopen`, `set`, `link`, `attach`, `progress ID "..."` | respond |
+| `wait ID` / `wait --inbox` | wait a short while for something to happen |
+| `agents`, `status ["text"] [--item ID] [--idle]`, `heartbeat` | who is doing what; set your own line |
 | `ping AGENT\|all ["message"]` | ask an agent where things stand; it answers first |
 | `plan apply FILE`, `plan show [ID]`, `plan list`, `plan template`, `assign ID AGENT`, `--plan ID` on new items | plans: lay out a goal and its work, hand it out |
-| `install-hooks`, `hook stop`, `hook prompt`, `watch` | wake agents when you reply, and keep their status current |
+| `install-hooks`, `hook stop\|prompt\|end`, `watch` | wake agents when you reply, keep them busy, and keep their status current |
 | `serve`, `sync [--watch]`, `config`, `install-skills`, `doctor` | system |
 
 Every command takes `--json`.

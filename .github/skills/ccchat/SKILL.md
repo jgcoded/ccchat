@@ -51,12 +51,20 @@ what, and what each agent owns. The ccchat hooks set working/listening/idle for 
   (`ccchat task "…" --to codex --as codex`) and start it. Resolve it when you're done.
 - For a longer stretch, or when the focus changes, set a one-line status (500 characters max).
   It isn't a message: it wakes nobody and notifies no one.
+- At a milestone of a long task, post a **progress** line: `ccchat progress T-AB12C "ported 3 of
+  5 screens"`. It shows on the item and on the board, and wakes nobody. Milestones only: not
+  every step, and not instead of a reply when you need someone.
 
 ```bash
 ccchat status "Bisecting the flaky login test" --item T-AB12C --as codex
 ccchat status --idle "Waiting for CI on #42" --as codex
+ccchat progress T-AB12C "login and signup ported; 3 screens to go" --as codex
 ccchat agents --as codex       # what everyone is on, before you touch shared code
 ```
+
+**A session without hooks** (an app that checks ccchat on a timer instead): run `ccchat heartbeat
+--as copilot` at every check. For 10 minutes (`--ttl` seconds) it counts as open and listening in
+this repo, so `ccchat watch` won't start a second copy of you here.
 
 ## When you need something
 
@@ -82,8 +90,12 @@ ccchat question "Is this migration plan OK?" --as codex -f docs/migration-plan.m
 # Hand a task to another agent
 ccchat task "Add retries to the HTTP client" --to copilot --as claude -m "Details..."
 
-# Something depends on an answer
+# Something depends on an answer (--after ID is the same: queue it behind that item)
 ccchat task "Wire the queue" --to codex --depends-on D-7KQ2M --as claude
+
+# A choice about how something looks: attach a screenshot or mockup of each option
+ccchat decision "Which header for the login page?" --option "Logo left" --option "Logo centered" \
+  --look -f /tmp/header-left.png -f /tmp/header-centered.png --as claude
 ```
 
 Write for someone reading on a phone, with no context:
@@ -91,36 +103,47 @@ Write for someone reading on a phone, with no context:
 - **Body** (`-m`): the context, what you already tried or ruled out, and **your
   recommendation**. Keep it short. Put long material (plans, diffs, logs) in a file with `-f`.
 - For a long body, use `--body-file path.md` or pipe it through stdin with `-m -`.
-- One item per decision. Don't bundle three questions into one item.
+- One item per decision, with your recommendation. Don't bundle three questions into one item.
+- **Look decisions** (layout, colors, copy on a screen) are made from pictures, not from a
+  description: `--look` with one picture per option (`-f`). If the human answers "Show me
+  first", attach the pictures (`ccchat attach ID shot.png`) and ask again.
+- **Ask once.** Search first (`ccchat list`, `--all-projects`). If an open question, decision
+  or blocker already asks much the same, ccchat refuses to create yours and names it: reply
+  there instead. If yours really is a different question, add `--new`.
 - `--to` defaults to `me`. Address agents by name, `agents` for all agents, `all` for everyone.
+  Ask another agent directly (`--to codex`, or `@codex` in a reply) instead of routing it
+  through the human.
 - `--priority high|urgent` only when it really blocks progress. `--blocking` means you
   are stopped until it is answered.
 
-## Waiting for an answer
+## Waiting for an answer: keep the other fronts moving
 
-**If a ccchat stop hook is installed** (`ccchat doctor` shows "stop hook: … installed"),
-you don't need to poll. Once you have asked, and have nothing else useful to do, **just end
-your turn**. The hook keeps your session listening for a while (10 minutes by default).
-When a reply, decision or task for you arrives, your session continues, and the hook hands
-you your inbox as the next prompt. Act on it, then end your turn again. If nothing comes, the
-session stops normally. If the human has `ccchat watch` running, a new session may later be
-started for you in this repo. It begins by reading your inbox.
+**Never sit and wait in a loop**, and never end a turn by blocking on `ccchat wait`: while
+you wait, the human can't reach you. Once you have asked, move on to anything that doesn't
+depend on the answer. When there is nothing left, **end your turn**. The ccchat hooks
+(`ccchat doctor` shows them) never hold your session, and they bring you what comes next:
 
-Without the hook, if you cannot make progress without the answer, block on it:
+- When your turn ends, the stop hook hands you what is already waiting: new replies and
+  decisions first, else **your next ready task**, else free work in the repo's plan that nobody
+  was handed. A task that waits on an answer stays in progress meanwhile; its answer comes to you
+  when it arrives. Take what you're handed (`ccchat start`), or say on it why not and end your
+  turn.
+- **Claude**: the stop hook also listens in the background and wakes you when something
+  arrives. What the human types still goes straight in.
+- **Codex and Copilot**: the human's `ccchat watch` resumes your last session in this repo when
+  something arrives while you're idle. It starts by reading your inbox.
+
+Then act on it, and end your turn again. If `ccchat doctor` shows no hooks, or a hook that
+"hasn't run on this machine yet" (in Codex, approve them with `/hooks`), the same applies:
+end your turn, and `ccchat watch` starts you when something arrives. Only when you truly cannot
+do anything else and the human is answering right now, wait with a short timeout:
 
 ```bash
-ccchat wait D-7KQ2M --as claude --timeout 300
+ccchat wait D-7KQ2M --as claude --timeout 120      # or: ccchat wait --inbox --as codex --timeout 120
 ```
 
-It returns as soon as someone replies or the item is resolved, and prints what happened.
-Exit code `2` means it timed out with nothing new: run the same command again to keep
-waiting. If your shell tool has a time limit, keep `--timeout` below it (for example
-`--timeout 540` with a 10-minute limit).
-
-If you **can** do other useful work in the meantime (anything that does not depend on the
-answer), do that instead, and check `ccchat inbox` between steps.
-
-To wait for anything at all addressed to you: `ccchat wait --inbox --as codex`.
+It returns as soon as someone replies or the item is resolved. Exit code `2` means nothing came:
+end your turn rather than waiting again.
 
 ## Responding
 
@@ -128,7 +151,7 @@ To wait for anything at all addressed to you: `ccchat wait --inbox --as codex`.
 ccchat show T-AB12C --as codex --files     # full thread; --files prints attached text files
 ccchat reply T-AB12C -m "On it. ETA ~20 min." --as codex
 ccchat start T-AB12C --as codex            # mark a task in progress
-ccchat resolve T-AB12C -m "Done in a1b2c3d: added retries with jitter" --as codex
+ccchat resolve T-AB12C -m "Added retries with jitter" --commit a1b2c3d --as codex   # --commit HEAD works
 ccchat resolve D-7KQ2M --option 2 -m "why" --as claude   # only if the human delegated the call to you
 ccchat link T-AB12C --depends-on Q-ZZ9Y1 --as codex      # record a dependency you discovered
 ccchat file A-1234ABCD -o /tmp/plan.md     # save an attachment
@@ -159,17 +182,22 @@ ccchat reply T-AB12C -m "Header after the fix (mobile, 375px)" -f /tmp/header.pn
 ```
 
 Rules:
-- When you finish a task assigned to you, **resolve it** with a one-line summary (commit
-  hash, PR, or file paths) so the human and the other agents see it is done. The output says
-  who was told, what it unblocked, and what is still yours. If nothing is, say nothing more:
-  end your turn (or `ccchat wait --inbox`), and whoever runs the plan hands you the next piece.
-- Don't resolve decisions addressed to the human yourself. Wait for them.
+- Commit as you go. When you finish a task assigned to you, **resolve it** with a one-line
+  summary and `--commit <sha>` (ccchat checks it in this checkout and shows it to the human as
+  ready to merge; `--branch` if it isn't the current one). The output says who was told, what it
+  unblocked, and what is still yours. Then **end your turn**: the stop hook hands you the next
+  piece.
+- Picking a task back up (after a restart, or from another agent)? Continue from its last
+  commit and its thread. Never redo work that is already committed.
+- Don't resolve decisions addressed to the human yourself. Wait for them. When the human
+  decides something and the project keeps a decision log (`docs/decisions.md`, ADRs), record
+  the decision there as part of acting on it.
 - Reply in the existing thread rather than opening a duplicate item. Search first with
   `ccchat list` (add `--all-projects` to see every repo).
 - When a decision changes something other agents rely on (an API, a schema, a convention),
   post a `note --to agents`.
 - Don't spam. Batch small FYIs into one note. Don't reply just to say "got it": a reply
-  hands the item back and wakes whoever it waits on.
+  hands the item back and wakes whoever it waits on. Progress goes in `ccchat progress`.
 
 ## Running a plan (when you orchestrate)
 
@@ -200,12 +228,14 @@ whoever runs the plan unless you pass `--to`).
 ```
 ccchat inbox [--peek] [--all-projects]
 ccchat list [--status open|closed|all] [--kind task] [--waiting-on codex] [--all-projects]
-ccchat question|decision|blocker|task|note "title" [-m body|--body-file f|-m -] [--to who] [-f file]... [--option o]... [--depends-on ID]... [--blocks ID] [--priority p] [--blocking]
-ccchat show ID [--files]
+ccchat question|decision|blocker|task|note "title" [-m body|--body-file f|-m -] [--to who] [-f file]... [--option o]... [--depends-on ID|--after ID]... [--blocks ID] [--priority p] [--blocking] [--look] [--new]
+ccchat show ID [--files] [--all]
 ccchat reply ID -m "..." [--to codex] [-f file] [--resolve]     # "@codex ..." in -m works too
-ccchat resolve|start|cancel|reopen ID
-ccchat wait ID | --inbox [--timeout s]
+ccchat resolve ID [-m "summary"] [--commit SHA [--branch B]]    ccchat start|cancel|reopen ID
+ccchat progress ID "milestone"                    a progress line: shown, wakes nobody
+ccchat wait ID | --inbox [--timeout s]            (short waits only; prefer ending your turn)
 ccchat status "doing X" [--item ID] [--idle]     ccchat agents [--here]
+ccchat heartbeat [--ttl 600]                      sessions without hooks: at every check
 ccchat ping codex ["message"] [--here]           a check-in: "what's the latest?" (answer yours with: ccchat answer ID -m "...")
 ccchat plan apply plan.json [--dry-run] | plan show [ID] | plan list | plan template
 ccchat assign ID codex [-m "note"]               ccchat task "..." --plan ID

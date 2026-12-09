@@ -10,15 +10,16 @@ import {
   newItemId, newMessageId, newAttachmentId, normalizeId, makeEvent,
   filterItems, byImpact, age, statusLabel, parseMentions, agentNames, agentStatus, AGENT_STATE_LABELS,
   ownersOf, plansOf, planStatus, planTags, pingEvents, pingInfo, pingProject, pingHint,
+  similarItems, ASK_KINDS, LOOK_TAG,
 } from '../web/model.js';
 import { planEvents, PlanError, PLAN_TEMPLATE } from './plan.js';
 import { Store, homeDir } from './store.js';
 import { loadConfig, readConfigFile, writeConfig, configPath, CONFIG_KEYS, sync, fetchAttachment, remoteHealth, subscribe } from './remote.js';
 import { relevantEvents } from './activity.js';
 import {
-  HOOK_AGENTS, HOOK_KINDS, DEFAULT_WAIT_SECONDS, adapterFor, parseHookInput, installHook, hookStatus,
+  HOOK_AGENTS, HOOK_KINDS, DEFAULT_LISTEN_SECONDS, LISTENS, adapterFor, parseHookInput, installHook, hookStatus,
 } from './hooks.js';
-import { presenceFile, writePresence, clearPresence, listPresence, pidAlive, readLock, watchLockFile } from './presence.js';
+import { presenceFile, writePresence, readPresence, clearPresence, listPresence, pidAlive, readLock, watchLockFile } from './presence.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
@@ -26,10 +27,11 @@ const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf
 // ------------------------------------------------------------------ args
 
 const ALIAS = { m: 'body', f: 'file', o: 'out', t: 'to', p: 'priority', h: 'help', j: 'json', a: 'as' };
-const MULTI = new Set(['file', 'option', 'depends-on', 'blocks', 'tag', 'to']);
+const MULTI = new Set(['file', 'option', 'depends-on', 'after', 'blocks', 'tag', 'to']);
 const BOOL = new Set([
   'json', 'blocking', 'peek', 'all', 'all-projects', 'watch', 'global', 'no-sync', 'help', 'files',
   'inbox', 'resolve', 'quiet', 'force', 'version', 'mine', 'remove', 'dry-run', 'once', 'backlog', 'idle', 'here',
+  'new', 'look', 'listen',
 ]);
 
 export function parseArgs(argv) {
@@ -65,7 +67,10 @@ export function parseArgs(argv) {
 
 class UsageError extends Error {}
 
-const list = (v) => (v || []).flatMap((x) => String(x).split(',')).map((x) => x.trim().toLowerCase()).filter(Boolean);
+// Lists split on commas or spaces: PowerShell turns an unquoted claude,codex into an array, and npm's
+// ccchat.ps1 shim hands that to node as one argument joined by spaces: "claude codex".
+const splitList = (v) => (v || []).flatMap((x) => String(x).split(/[\s,]+/)).filter(Boolean);
+const list = (v) => splitList(v).map((x) => x.toLowerCase());
 
 // ------------------------------------------------------------------ context
 
@@ -240,15 +245,40 @@ async function maybeSync(ctx, { quiet = true } = {}) {
 }
 
 async function commit(ctx, events) {
+  // A run `ccchat watch` started: mark what it posts, so it is told apart from your own sessions.
+  if (process.env.CCCHAT_DISPATCHED) {
+    for (const e of events) if (e.type === 'item.create' || (e.type === 'message.add' && !e.data.system)) e.data.dispatched = true;
+  }
   ctx.store.insertEvents(events);
   await maybeSync(ctx);
   return ctx.store.state();
 }
 
-/** A status line for `actor` in this repo (see agent.status in web/model.js). */
+/** A status line for `actor` in this repo (see agent.status in web/model.js), with its branch and last commit. */
 function statusEvent(ctx, actor, data, ts = Date.now()) {
-  const clean = Object.fromEntries(Object.entries({ project: ctx.project, ...data }).filter(([, v]) => v != null && v !== ''));
+  const here = (!data.project || data.project === ctx.project) && ctx.repo?.fromGit && ctx.repo.top;
+  const where = here ? { branch: ctx.repo.branch, commit: lastCommit(ctx.repo.top) } : {};
+  const clean = Object.fromEntries(Object.entries({ project: ctx.project, ...where, ...data }).filter(([, v]) => v != null && v !== ''));
   return makeEvent(actor, 'agent.status', clean, ts);
+}
+
+/** This checkout's last commit: {sha, subject, ts}, or null. */
+function lastCommit(top) {
+  const out = git(top, 'log', '-1', '--format=%H%x1f%s%x1f%ct');
+  if (!out) return null;
+  const [sha, subject = '', ct] = out.split('\x1f');
+  return /^[0-9a-f]{40,64}$/.test(sha) ? { sha, subject: subject.slice(0, 300), ts: Number(ct) * 1000 || null } : null;
+}
+
+/** The commit `ref` names in this checkout, for `resolve --commit`: {sha, branch, subject}. */
+function commitInfo(ctx, ref, branch) {
+  const top = ctx.repo.top;
+  if (!top) throw new UsageError('--commit needs to run inside the git checkout that has the commit');
+  const r = String(ref).trim();
+  if (!r || r.startsWith('-') || !/^[\w./~^@{}-]+$/.test(r)) throw new UsageError(`--commit: "${r}" is not a commit`);
+  const sha = git(top, 'rev-parse', '--verify', '--quiet', `${r}^{commit}`);
+  if (!/^[0-9a-f]{40,64}$/.test(sha)) throw new UsageError(`--commit: no commit "${r}" in ${top}`);
+  return { sha, branch: String(branch || ctx.repo.branch || '').slice(0, 200), subject: git(top, 'log', '-1', '--format=%s', sha).slice(0, 300) };
 }
 
 /** Push to the remote from a detached process, so a hook never makes the agent wait on the network. */
@@ -312,16 +342,37 @@ async function createItem(ctx, kind, titleParts) {
   if (plan && !plan.is_plan) throw new UsageError(`${plan.id} is not a plan. See them with: ccchat plan list`);
   // A plan task nobody was named for goes to whoever runs the plan, to hand out.
   if (!to.length) to = plan && kind === 'task' ? (actor === plan.from ? [] : [plan.from]) : actor === HUMAN ? ['agents'] : [HUMAN];
-  const deps = (flags['depends-on'] || []).flatMap((d) => d.split(',')).map(normalizeId);
+  // --after ID queues it behind another item: the same as --depends-on
+  const deps = splitList([...(flags['depends-on'] || []), ...(flags.after || [])]).map(normalizeId);
   for (const d of deps) getItem(state, d);
-  const blocks = (flags.blocks || []).flatMap((d) => d.split(',')).map(normalizeId);
+  const blocks = splitList(flags.blocks).map(normalizeId);
   for (const d of blocks) getItem(state, d);
+  const tags = [...list(flags.tag), ...(plan ? planTags(plan.id) : [])];
+  if (flags.look) {
+    // A choice about how something looks is made from pictures, not from a description of them.
+    if (!(flags.file || []).some((f) => mimeFor(f).startsWith('image/'))) {
+      throw new UsageError('--look: a decision about how something looks needs a picture of each option. Add them with -f option-a.png -f option-b.png');
+    }
+    if (!tags.includes(LOOK_TAG)) tags.push(LOOK_TAG);
+  }
+  // Ask once: two agents asking the human the same thing costs the human twice.
+  if (!flags.new && actor !== HUMAN && !plan && ASK_KINDS.includes(kind)) {
+    const similar = similarItems(state, { project: ctx.project, title });
+    if (similar.length) {
+      throw new UsageError([
+        `not created: ${similar.length === 1 ? 'an open item asks' : 'open items ask'} much the same in ${ctx.project}:`,
+        ...similar.slice(0, 3).map(({ item: i }) => `  ${i.id} ${KINDS[i.kind].label.toLowerCase()} from ${i.from}: ${i.title}${i.waiting_on.length ? '  (waiting on ' + i.waiting_on.join(', ') + ')' : ''}`),
+        `Add to it instead: ccchat reply ${similar[0].item.id} -m "..." --as ${actor}`,
+        'If yours really is a different question, add --new.',
+      ].join('\n'));
+    }
+  }
   const id = newItemId(kind);
   const ts = Date.now();
   const events = [
     makeEvent(actor, 'item.create', {
       id, kind, title, body: readBody(flags), project: plan ? plan.project : ctx.project, branch: ctx.repo.branch, worktree: ctx.repo.worktree, to, priority,
-      blocking: !!flags.blocking, options: flags.option || [], tags: [...list(flags.tag), ...(plan ? planTags(plan.id) : [])], depends_on: deps,
+      blocking: !!flags.blocking, options: flags.option || [], tags, depends_on: deps,
     }, ts),
     ...attachFiles(ctx, id, null, flags.file, ts),
     ...blocks.map((b, i) => makeEvent(actor, 'edge.add', { from: b, to: id, type: 'depends_on' }, ts + 100 + i)),
@@ -439,7 +490,7 @@ function finishedNote(ctx, it, st) {
 }
 
 commands.resolve = async (ctx, id, ...rest) => {
-  if (!id) throw new UsageError('usage: ccchat resolve <id> [-m "resolution"] [--option N]');
+  if (!id) throw new UsageError('usage: ccchat resolve <id> [-m "resolution"] [--option N] [--commit SHA [--branch B]]');
   const state = ctx.store.state();
   const item = getItem(state, id);
   let resolution = (readBody(ctx.flags) || rest.join(' ')).trim();
@@ -453,8 +504,15 @@ commands.resolve = async (ctx, id, ...rest) => {
     resolution = resolution ? `${opt} — ${resolution}` : opt;
   }
   set.resolution = resolution || KINDS[item.kind].done;
+  // --commit SHA: the commit that did it, checked in this checkout. The phone shows it as ready to merge.
+  const done = ctx.flags.commit != null ? commitInfo(ctx, ctx.flags.commit, ctx.flags.branch) : null;
+  const where = done ? `commit ${done.sha.slice(0, 9)}${done.branch ? ' on ' + done.branch : ''}` : '';
+  if (done) set.resolution += ` (${where})`;
   return setFields(ctx, id, set, 'resolve', {
-    extra: (it, ts) => finishedStatus(ctx, it, ts),
+    extra: (it, ts) => [
+      ...finishedStatus(ctx, it, ts),
+      ...(done ? [makeEvent(ctx.actor, 'message.add', { id: newMessageId(), item_id: it.id, body: `✓ ${where}: ${done.subject}`, system: true, quiet: true, commit: done }, ts + 1)] : []),
+    ],
     after: (it, st) => finishedNote(ctx, it, st),
   });
 };
@@ -496,8 +554,8 @@ commands.link = async (ctx, id, maybeDep) => {
   await maybeSync(ctx);
   const state = ctx.store.state();
   const item = getItem(state, id || '');
-  const deps = [...(ctx.flags['depends-on'] || []), ...(maybeDep ? [maybeDep] : [])].flatMap((d) => d.split(',')).map((d) => getItem(state, d).id);
-  const blocks = (ctx.flags.blocks || []).flatMap((d) => d.split(',')).map((d) => getItem(state, d).id);
+  const deps = splitList([...(ctx.flags['depends-on'] || []), ...(maybeDep ? [maybeDep] : [])]).map((d) => getItem(state, d).id);
+  const blocks = splitList(ctx.flags.blocks).map((d) => getItem(state, d).id);
   const pairs = [...deps.map((d) => [item.id, d]), ...blocks.map((b) => [b, item.id])];
   if (!pairs.length) throw new UsageError('usage: ccchat link <id> --depends-on <other>   (or --blocks <other>)');
   for (const [a, b] of pairs) if (wouldCycle(state, a, b)) throw new UsageError(`linking ${a} → ${b} would create a dependency cycle`);
@@ -576,6 +634,9 @@ commands.show = async (ctx, id) => {
   if (item.dependents.length) out.push(`blocks:     ${item.dependents.map(ref).join(', ')}`);
   if (item.options.length) out.push('options:\n' + item.options.map((o, i) => `   ${i + 1}) ${o}${item.chosen_option === o ? green('  ✓ chosen') : ''}`).join('\n'));
   if (item.attachments.length) out.push('files:\n' + item.attachments.map((a) => `   ${a.id}  ${a.name}  ${dim(fmtSize(a.size) + ' by ' + a.by)}`).join('\n'));
+  if (item.tags.includes(LOOK_TAG)) out.push(`look:       ${dim('a choice about how something looks: open the pictures (ccchat file ID -o name.png)')}`);
+  if (item.progress && !item.closed) out.push(`progress:   ${item.progress.text} ${dim('(' + item.progress.by + ', ' + age(item.progress.ts) + ' ago)')}`);
+  if (item.commit) out.push(`commit:     ${bold(item.commit.sha.slice(0, 9))}${item.commit.branch ? ' on ' + item.commit.branch : ''}${item.commit.subject ? dim(' · ' + item.commit.subject) : ''}${item.status === 'resolved' ? green('  ready to merge') : ''}`);
   if (item.body) out.push('\n' + indent(item.body, '  '));
   if (ctx.flags.files) {
     for (const a of item.attachments) {
@@ -585,13 +646,21 @@ commands.show = async (ctx, id) => {
   }
   if (item.messages.length) {
     out.push('\n' + dim('──── thread ────'));
+    // Progress lines fold: the last three show, the rest are counted (--all shows every one).
+    const progress = item.messages.filter((m) => m.progress);
+    const shown = new Set(ctx.flags.all ? progress : progress.slice(-3));
+    if (progress.length > shown.size) out.push(dim(`· ${progress.length - shown.size} earlier progress updates (ccchat show ${item.id} --all)`));
     for (const m of item.messages) {
+      if (m.progress) {
+        if (shown.has(m)) out.push(dim(`· progress from ${m.author}: ${m.body} (${age(m.ts)} ago)`));
+        continue;
+      }
       if (m.system) {
         out.push(dim(`· ${m.body} (${age(m.ts)} ago)`));
         continue;
       }
       const files = m.attachments.length ? dim(`  [files: ${m.attachments.join(', ')}]`) : '';
-      out.push(`${bold(m.author)} ${dim(age(m.ts) + ' ago')}${files}\n${indent(m.body, '  ')}`);
+      out.push(`${bold(m.author)} ${dim(age(m.ts) + ' ago')}${m.dispatched ? dim(' · in a run ccchat watch started') : ''}${files}\n${indent(m.body, '  ')}`);
     }
   }
   if (item.closed) out.push('\n' + green(`✓ ${statusLabel(item)} by ${item.resolved_by} ${age(item.resolved_at)} ago`) + (item.resolution ? `: ${item.resolution}` : ''));
@@ -884,6 +953,8 @@ function agentJson(a) {
     project: a.project,
     via: a.via,
     stale: a.stale,
+    branch: a.branch || null,
+    commit: a.commit || null,
     last_seen: a.lastSeen || null,
     focus: a.focus ? itemRef(a.focus) : null,
     sessions: a.sessions.map(({ project, state, since, text, item_id, session_id, via, until }) => ({ project, state, since, text, item_id, session_id, via, until })),
@@ -914,6 +985,10 @@ export function agentsReport(state, project = '*', now = Date.now()) {
     else if (a.state === 'unknown') bits.push(a.lastSeen ? `last active ${age(a.lastSeen, now)} ago` : 'never seen');
     if (all && a.project) bits.push(dim(a.project));
     out.push('', `${bold(a.actor.padEnd(8))} ${stateColor(a.state, `${STATE_MARK[a.state]} ${AGENT_STATE_LABELS[a.state]}`)}${bits.length ? ' · ' + bits.join(' · ') : ''}`);
+    if (a.branch || a.commit) {
+      const cm = a.commit ? ` · ${a.commit.sha.slice(0, 7)} ${a.commit.subject}${a.commit.ts ? dim(' (' + age(a.commit.ts, now) + ' ago)') : ''}` : '';
+      out.push(`         ${dim('on'.padEnd(10))}${a.branch || dim('(no branch)')}${cm}`);
+    }
     const sub = (label, items, max = 3) => {
       items.slice(0, max).forEach((i, n) => out.push(`         ${dim((n ? '' : label).padEnd(10))}${bold(i.id)} ${i.title}${all ? dim(' · ' + i.project) : ''}`));
       if (items.length > max) out.push(dim(`                   +${items.length - max} more`));
@@ -928,7 +1003,16 @@ export function agentsReport(state, project = '*', now = Date.now()) {
     sub('needs you', a.needsYou);
     for (const s of a.sessions.slice(1)) out.push(dim(`         also      ${AGENT_STATE_LABELS[s.state].toLowerCase()} in ${s.project || '?'} · ${age(s.since, now)}`));
   }
-  return { json: { project, agents: agents.map(agentJson) }, text: out.join('\n') };
+  // Your side of the board: what waits on you, what unblocks the most first.
+  const yours = filterItems(state, { project, waitingOn: HUMAN }).sort((x, y) => y.unblocks - x.unblocks || byImpact(x, y));
+  if (yours.length) {
+    out.push('', bold(`Waiting on you (${yours.length})`) + dim(' · what unblocks the most first'));
+    for (const i of yours.slice(0, 8)) {
+      out.push(`  ${bold(i.id)} ${KINDS[i.kind].label.toLowerCase()} from ${i.from}: ${i.title}${i.unblocks ? magenta(' · unblocks ' + i.unblocks) : ''}${i.blocking ? red(' · blocking') : ''}${all ? dim(' · ' + i.project) : ''}`);
+    }
+    if (yours.length > 8) out.push(dim(`  +${yours.length - 8} more: ccchat inbox --as me${all ? ' --all-projects' : ''}`));
+  }
+  return { json: { project, agents: agents.map(agentJson), waiting_on_you: yours.map((i) => ({ ...itemRef(i), unblocks: i.unblocks })) }, text: out.join('\n') };
 }
 
 commands.agents = async (ctx) => {
@@ -951,6 +1035,47 @@ commands.status = async (ctx, ...words) => {
   const ev = statusEvent(ctx, actor, { state, text, item_id: item?.id, via: 'cli' });
   await commit(ctx, [ev]);
   print(ctx, { ok: true, status: ev.data }, `${bold(actor)} ${stateColor(state, `${STATE_MARK[state]} ${AGENT_STATE_LABELS[state]}`)} in ${ctx.project}${text ? ' · ' + text : ''}${item ? ` · ${bold(item.id)} ${item.title}` : ''}`);
+};
+
+/**
+ * `ccchat progress ID "ported 3 of 5"`: the item's progress line. Shown on the item and on the
+ * board, folded in its thread; it wakes nobody (replies, questions, blockers and resolve do).
+ */
+commands.progress = async (ctx, id, ...rest) => {
+  const actor = requireActor(ctx);
+  const text = (readBody(ctx.flags) || rest.join(' ')).trim();
+  if (!id || !text) throw new UsageError('usage: ccchat progress <id> "what changed"   (updates its progress line; wakes nobody)');
+  if (text.length > LIMITS.status) throw new UsageError(`progress is at most ${LIMITS.status} characters; post a reply for more`);
+  await maybeSync(ctx);
+  const item = getItem(ctx.store.state(), id);
+  const ts = Date.now();
+  const events = [makeEvent(actor, 'message.add', { id: newMessageId(), item_id: item.id, body: text, progress: true }, ts)];
+  if (actor !== HUMAN) events.push(statusEvent(ctx, actor, { project: item.project, state: 'working', text: `${item.id}: ${text}`.slice(0, LIMITS.status), item_id: item.id, via: 'cli' }, ts + 1));
+  await commit(ctx, events);
+  print(ctx, { ok: true, item: item.id, progress: text }, `${green('progress')} on ${bold(item.id)}: ${text}  ${dim('(wakes nobody; replies, questions and resolve do)')}`);
+};
+
+/**
+ * `ccchat heartbeat --as copilot [--ttl 600]`: for a session that has no hooks (an app that
+ * checks ccchat on a timer). For ttl seconds it counts as open and listening here, so `ccchat
+ * watch` won't start a second copy of it in this folder. Run it from every check.
+ */
+commands.heartbeat = async (ctx) => {
+  const actor = requireActor(ctx);
+  if (actor === HUMAN) throw new UsageError('heartbeat is for agent sessions without hooks; see who is around with: ccchat agents');
+  const ttl = Number(ctx.flags.ttl ?? 600);
+  if (!(ttl >= 30 && ttl <= 86_400)) throw new UsageError('--ttl is in seconds, from 30 to 86400');
+  const now = Date.now();
+  const where = ctx.repo.top || process.cwd();
+  writePresence(presenceFile(actor, ctx.project, `heartbeat-${where}`), { agent: actor, project: ctx.project, cwd: where, state: 'open', ttl, since: now, pid: 0 });
+  // The phone shows it as listening. One status line per half ttl is plenty.
+  await maybeSync(ctx);
+  const cur = ctx.store.state().presence.find((p) => p.actor === actor && p.project === ctx.project);
+  if (!(cur && cur.state === 'listening' && cur.via === 'heartbeat' && cur.until - now > ttl * 500)) {
+    await commit(ctx, [statusEvent(ctx, actor, { state: 'listening', via: 'heartbeat', until: now + ttl * 1000 })]);
+  }
+  print(ctx, { ok: true, agent: actor, project: ctx.project, ttl, until: now + ttl * 1000 },
+    `${bold(actor)} ${cyan('◐ listening')} in ${ctx.project} for ${Math.round(ttl / 60)} min: ccchat watch won't start another ${actor} here meanwhile. Run this again from your next check.`);
 };
 
 // ------------------------------------------------------------------ pings
@@ -1000,7 +1125,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
  * every 60s as a safety net, or every pollMs while the socket is down.
  * Returns the activity (non-empty) or null on timeout.
  */
-async function waitForActivity(ctx, actor, project, { timeoutMs, pollMs = 5000, onTick } = {}) {
+async function waitForActivity(ctx, actor, project, { timeoutMs, pollMs = 5000, onTick, stop } = {}) {
   const deadline = Date.now() + timeoutMs;
   const remote = ctx.cfg.remote && ctx.cfg.autoSync && !ctx.flags['no-sync'];
   let dirty = true;
@@ -1022,7 +1147,7 @@ async function waitForActivity(ctx, actor, project, { timeoutMs, pollMs = 5000, 
         if (activity.length) return activity;
       }
       onTick?.();
-      if (Date.now() >= deadline) return null;
+      if (stop?.() || Date.now() >= deadline) return null;
       await sleep(Math.min(1000, deadline - Date.now()));
     }
   } finally {
@@ -1126,130 +1251,296 @@ function claimStdout() {
 
 const MAX_REASON = 16_000;
 
-export function wakeReason(agent, project, inboxText) {
+/** What a hook hands an agent with its inbox: what this is, and what to do with it. */
+export function wakeReason(agent, project, inboxText, { background = false } = {}) {
   let body = inboxText;
   if (body.length > MAX_REASON) body = body.slice(0, MAX_REASON) + `\n…(truncated; run: ccchat inbox --peek --as ${agent})`;
   return (
-    `ccchat: new activity for you (${agent}) in ${project} arrived while you were idle, so the ccchat stop hook kept your session going. ` +
+    `ccchat: new activity for you (${agent}) in ${project}${background ? ' arrived, so ccchat woke you' : ' was waiting when your turn ended, so the ccchat stop hook kept you going'}. ` +
     `It is your inbox, exactly as \`ccchat inbox --as ${agent}\` would print it; the messages come from the human (me) and the other agents. ` +
     `Act on it now (reply, resolve, or do the work) with the ccchat CLI as usual. ` +
-    `When you are done, or are waiting on someone again, just end your turn: the hook keeps listening.\n\n${body}`
+    `When you are done, or are waiting on someone again, just end your turn: ccchat brings you whatever comes next.\n\n${body}`
   );
 }
 
+/**
+ * The hand-over of the next piece of work: from the agent's own queue, or (`why` "free") a plan
+ * task nobody has been handed yet. `doing`: its tasks that stay in progress meanwhile.
+ */
+export function queueReason(agent, item, why = 'queue', doing = []) {
+  const as = ` --as ${agent}`;
+  const head = why === 'free'
+    ? `ccchat: nothing in your own queue can move right now, so you have been given free work in ${item.project}: ${item.id} ${item.title} (from plan ${item.plan}, which ${item.plan_owner} hadn't handed out yet; it is assigned to you now, so nobody else takes it).`
+    : `ccchat: next in your queue in ${item.project}: ${item.id} ${item.title}`;
+  return [
+    head,
+    ...(doing.length ? [`(${doing.map((i) => i.id).join(', ')} stays in progress; ccchat brings you its answers when they come.)`] : []),
+    ...(item.body ? [indent(item.body.length > 2000 ? item.body.slice(0, 2000) + '…' : item.body, '  ')] : []),
+    `Start it: ccchat start ${item.id}${as}. Do it, then resolve it with the commit: ccchat resolve ${item.id} -m "summary" --commit <sha>${as}`,
+    why === 'free'
+      ? `If you shouldn't take it (it needs a decision first, or it isn't yours to do), hand it back with a reason (ccchat assign ${item.id} ${item.plan_owner} -m "..."${as}) and end your turn.`
+      : `If you shouldn't take it (it needs a decision first, or it isn't yours to do), say so on it (ccchat reply ${item.id} -m "..."${as}) and end your turn.`,
+  ].join('\n');
+}
+
+let hookQuiet = false; // Claude's background listener: stderr is what Claude sees when it wakes
 function hookLog(msg) {
-  process.stderr.write(`ccchat hook: ${msg}\n`);
+  if (!hookQuiet) process.stderr.write(`ccchat hook: ${msg}\n`);
 }
 
 commands.hook = async (ctx, sub) => {
   if (sub === 'prompt') return hookPrompt(ctx);
-  if (sub !== 'stop') throw new UsageError('usage: ccchat hook stop|prompt --agent claude|codex|copilot [--timeout 600]');
-  const emit = claimStdout();
-  colorOn = false;
-  let out = '{}';
-  let waitingFile = null;
-  try {
-    const agent = String(ctx.flags.agent || '').toLowerCase();
-    const adapter = adapterFor(agent);
-    out = adapter.allow();
-    if (/^(0|off|false|no)$/i.test(process.env.CCCHAT_HOOK || '')) return hookLog('disabled by CCCHAT_HOOK');
-    const input = parseHookInput(await readStdin());
-    const foreign = adapter.foreign(input);
-    if (foreign) return hookLog(`this payload comes from ${foreign}, not ${agent}; letting it stop`);
-    const h = adapter.parse(input);
-    const cwd = h.cwd && fs.existsSync(h.cwd) ? h.cwd : process.cwd();
-    const repo = detectRepo(ctx.flags, ctx.cfg, cwd);
-    Object.assign(ctx, { actor: agent, project: repo.project, repo });
-    recordRepo(ctx.store, repo, agent, h.sessionId);
-
-    const file = presenceFile(agent, repo.project, h.sessionId || 'unknown');
-    const prev = listPresence({ agent, project: repo.project }).find((p) => p.file === file);
-    // What the phone's Agents view shows for this session. Written locally; synced while waiting.
-    const status = (state, data = {}) => {
-      try {
-        ctx.store.insertEvents([statusEvent(ctx, agent, { state, session_id: h.sessionId, via: 'hook', ...data })]);
-      } catch (err) {
-        hookLog(`could not record status: ${err.message}`);
-      }
-    };
-    // Consecutive blocks in this streak. A fresh stop (stop_hook_active false) starts over.
-    const streak = h.stopHookActive ? Number(prev?.blocks || 0) : 0;
-    if (adapter.blockCap && streak >= adapter.blockCap) {
-      clearPresence(file, prev?.pid);
-      status('idle');
-      syncInBackground(ctx);
-      return hookLog(`${agent} ignores more than ${adapter.blockCap} blocks in a row; letting it stop (ccchat watch can pick up from here)`);
-    }
-    const waitS = Number(ctx.flags.timeout ?? ctx.cfg.hookWait ?? DEFAULT_WAIT_SECONDS);
-    if (!(waitS > 0)) {
-      status('idle');
-      syncInBackground(ctx);
-      return hookLog('wait is 0; letting it stop');
-    }
-    const base = { agent, project: repo.project, cwd, session_id: h.sessionId, event: h.event, blocks: streak, since: Date.now() };
-    writePresence(file, { ...base, state: 'waiting' });
-    waitingFile = file;
-    status('listening', { until: Date.now() + waitS * 1000 });
-    let beat = Date.now();
-    const activity = await waitForActivity(ctx, agent, repo.project, {
-      timeoutMs: waitS * 1000,
-      pollMs: 5000,
-      onTick: () => {
-        if (Date.now() - beat >= 15_000) {
-          beat = Date.now();
-          writePresence(file, { ...base, state: 'waiting' });
-        }
-      },
-    });
-    if (!activity) {
-      ctx.store.setMeta(`idle:${agent}|${repo.project}`, Date.now());
-      status('idle');
-      syncInBackground(ctx);
-      return hookLog(`nothing new for ${agent} in ${repo.project} after ${waitS}s; letting it stop`);
-    }
-    const report = inboxReport(ctx, agent, repo.project, { advance: true, via: 'its stop hook woke it' });
-    // The agent is about to work on it: keep the session marked open for `ccchat watch`.
-    writePresence(file, { ...base, state: 'working', blocks: streak + 1 });
-    waitingFile = null;
-    const ids = report.activity.map((a) => a.item.id);
-    status('working', { text: `Picking up ${ids.slice(0, 3).join(', ')}${ids.length > 3 ? ` and ${ids.length - 3} more` : ''}`, item_id: ids[0] });
-    syncInBackground(ctx);
-    out = adapter.block(wakeReason(agent, repo.project, report.text));
-    hookLog(`woke ${agent}: ${ids.join(', ')}`);
-  } catch (err) {
-    hookLog(err instanceof UsageError ? err.message : `error: ${err.message} (letting the agent stop)`);
-  } finally {
-    if (waitingFile) clearPresence(waitingFile);
-    emit(out + '\n');
-  }
+  if (sub === 'end') return hookEnd(ctx);
+  if (sub !== 'stop') throw new UsageError('usage: ccchat hook stop|prompt|end --agent claude|codex|copilot [--listen [--timeout 43200]]');
+  return ctx.flags.listen ? hookListen(ctx) : hookStop(ctx);
 };
 
 /**
- * `ccchat hook prompt`: you just sent the agent a prompt. Record "working" for the phone and for
- * `ccchat watch` (which then won't start a second run here), and return at once. Prints nothing:
- * Claude Code and Codex add a prompt hook's stdout to your prompt.
+ * What every hook starts with: read the tool's JSON, find the repo, remember it for `ccchat
+ * watch`, note that this hook ran (`ccchat doctor` shows it). `skip` says why to step aside.
  */
-async function hookPrompt(ctx) {
+async function hookContext(ctx, kind) {
+  const agent = String(ctx.flags.agent || '').toLowerCase();
+  const adapter = adapterFor(agent);
+  if (/^(0|off|false|no)$/i.test(process.env.CCCHAT_HOOK || '')) return { adapter, skip: 'disabled by CCCHAT_HOOK' };
+  const input = parseHookInput(await readStdin());
+  const foreign = adapter.foreign(input);
+  if (foreign) return { adapter, skip: `this payload comes from ${foreign}, not ${agent}` };
+  const h = adapter.parse(input);
+  const cwd = h.cwd && fs.existsSync(h.cwd) ? h.cwd : process.cwd();
+  const repo = detectRepo(ctx.flags, ctx.cfg, cwd);
+  Object.assign(ctx, { actor: agent, project: repo.project, repo });
+  recordRepo(ctx.store, repo, agent, h.sessionId);
+  try {
+    ctx.store.setMeta(`hookran:${agent}:${kind}`, Date.now());
+  } catch {}
+  const file = presenceFile(agent, repo.project, h.sessionId || 'unknown');
+  const prev = readPresence(file);
+  // What the phone's Agents view shows for this session. Written locally, synced in the background.
+  const status = (state, data = {}) => {
+    try {
+      ctx.store.insertEvents([statusEvent(ctx, agent, { state, session_id: h.sessionId, via: 'hook', ...data })]);
+    } catch (err) {
+      hookLog(`could not record status: ${err.message}`);
+    }
+  };
+  const presence = (state, extra = {}) =>
+    writePresence(file, { agent, project: repo.project, cwd, session_id: h.sessionId, event: h.event, blocks: 0, since: Date.now(), state, ...extra });
+  return { agent, adapter, h, cwd, repo, file, prev, status, presence };
+}
+
+/**
+ * Pipelining: the next piece of work for `agent` in `project` when its turn ends, so it moves on
+ * instead of waiting while something of it is stuck on an answer. Its own ready tasks first
+ * (by impact), then free work: a plan task its lead hasn't handed out yet. Each task is offered
+ * once (the agent may decline it). Not after a turn of yours in which it neither finished a task
+ * nor asked you anything: then you were just talking to it.
+ */
+export function nextWork(st, agent, project, { since = 0, humanTurn = false, offered = () => false } = {}) {
+  const items = [...st.items.values()].filter((i) => i.project === project);
+  if (humanTurn) {
+    const did = items.some((i) => (i.resolved_by === agent && i.resolved_at >= since) || (i.from === agent && i.created_at >= since && !i.closed && i.waiting_on.includes(HUMAN)));
+    if (!did) return null;
+  }
+  const owns = (i) => ownersOf(i, st.actors).includes(agent);
+  const ready = items.filter((i) => i.ready && !offered(i.id)).sort(byImpact);
+  const doing = items.filter((i) => i.kind === 'task' && i.status === 'in_progress' && owns(i));
+  const mine = ready.find(owns);
+  if (mine) return { item: mine, why: 'queue', doing };
+  const free = ready.find((i) => i.plan && !i.to.length && i.plan_owner !== agent);
+  return free ? { item: free, why: 'free', doing } : null;
+}
+
+/** What is waiting for the agent right now: unread news, else its next piece of work. */
+function pendingFor(ctx, hc) {
+  const { agent, repo, prev } = hc;
+  const upTo = ctx.store.maxRowid();
+  ctx.store._state = null;
+  const st = ctx.store.state();
+  const unread = relevantEvents(ctx.store, st, agent, ctx.store.getCursor(agent, repo.project), { project: repo.project, upTo });
+  if (unread.length) return { kind: 'news' };
+  const work = nextWork(st, agent, repo.project, {
+    since: prev?.since ?? Date.now() - 30 * 60_000,
+    humanTurn: prev?.by === HUMAN,
+    offered: (id) => !!ctx.store.getMeta(`handed:${agent}|${id}`, null),
+  });
+  return work ? { kind: 'work', ...work } : null;
+}
+
+/** Hand `pending` to the agent: mark it read / handed, say "working". Returns the text for it. */
+function handOver(ctx, hc, pending, { background, blocks = 0 }) {
+  const { agent, repo, status } = hc;
+  // The agent is about to work on it: keep the session marked open for `ccchat watch`.
+  hc.presence('working', { blocks });
+  if (pending.kind === 'work') {
+    ctx.store.setMeta(`handed:${agent}|${pending.item.id}`, Date.now());
+    if (pending.why === 'free') {
+      // Claim it, so two idle agents aren't both handed the same task. Its lead sees who took it.
+      const ts = Date.now();
+      ctx.store.insertEvents([
+        makeEvent(agent, 'item.update', { id: pending.item.id, set: { to: [agent] } }, ts),
+        makeEvent(agent, 'message.add', { id: newMessageId(), item_id: pending.item.id, body: `${agent} took this: it had nothing else it could move on, and nobody had been handed this yet (its stop hook gave it free plan work)`, system: true }, ts + 1),
+      ]);
+    }
+    status('working', { text: `${pending.why === 'free' ? 'Offered free work' : 'Next in its queue'}: ${pending.item.id}`, item_id: pending.item.id });
+    return queueReason(agent, pending.item, pending.why, pending.doing);
+  }
+  const report = inboxReport(ctx, agent, repo.project, { advance: true, via: background ? 'ccchat woke it' : 'its stop hook handed it over' });
+  const ids = report.activity.map((a) => a.item.id);
+  status('working', { text: `Picking up ${ids.slice(0, 3).join(', ')}${ids.length > 3 ? ` and ${ids.length - 3} more` : ''}`, item_id: ids[0] });
+  return wakeReason(agent, repo.project, report.text, { background });
+}
+
+/**
+ * `ccchat hook stop`: the agent ended its turn. Never waits. If news or the next task in its queue
+ * is already there, hand it over and keep the agent going; else let it stop (it is idle now, and
+ * `ccchat watch` may start it when news arrives).
+ */
+async function hookStop(ctx) {
+  const emit = claimStdout();
+  colorOn = false;
+  let out = '{}';
+  try {
+    const hc = await hookContext(ctx, 'stop');
+    out = hc.adapter.allow();
+    if (hc.skip) return hookLog(`${hc.skip}; letting it stop`);
+    const { agent, adapter, h, repo, file, prev, status } = hc;
+    // Consecutive hand-overs in this streak. A fresh stop (stop_hook_active false) starts over.
+    const streak = h.stopHookActive ? Number(prev?.blocks || 0) : 0;
+    const capped = adapter.blockCap && streak >= adapter.blockCap;
+    if (capped) hookLog(`${agent} ignores more than ${adapter.blockCap} blocks in a row; letting it stop (ccchat watch can pick up from here)`);
+    const pending = capped ? null : pendingFor(ctx, hc);
+    if (pending) {
+      out = adapter.block(handOver(ctx, hc, pending, { background: false, blocks: streak + 1 }));
+      syncInBackground(ctx);
+      return hookLog(`handed ${agent} ${pending.kind === 'work' ? pending.item.id : 'its news'}`);
+    }
+    clearPresence(file, prev?.pid);
+    ctx.store.setMeta(`idle:${agent}|${repo.project}`, Date.now());
+    status('idle');
+    syncInBackground(ctx);
+    hookLog(`nothing waiting for ${agent} in ${repo.project}; letting it stop`);
+  } catch (err) {
+    hookLog(err instanceof UsageError ? err.message : `error: ${err.message} (letting the agent stop)`);
+  } finally {
+    emit(out + '\n');
+  }
+}
+
+/**
+ * `ccchat hook stop --listen` (Claude): installed with "async" + "asyncRewake", so it runs in the
+ * background and the session is free: you type as usual. It waits for news and wakes Claude by
+ * exiting 2 with the news on stderr. A newer hook of the same session (the next turn's, or the
+ * prompt hook when you type) takes the session's presence file over; then this one bows out.
+ * A Claude Code that doesn't know asyncRewake runs it in the foreground: exit 2 still hands the
+ * news over (Stop treats it as "keep going"), it just holds the session while it waits.
+ */
+async function hookListen(ctx) {
+  // Stdout is ignored here; stderr is what Claude reads when it wakes, so nothing else goes there.
+  const wakeWrite = process.stderr.write.bind(process.stderr);
+  process.stdout.write = () => true;
+  process.stderr.write = () => true;
+  hookQuiet = true;
+  colorOn = false;
+  let waiting = false;
+  let hc = null;
+  const wake = (text) => {
+    wakeWrite(text + '\n');
+    process.exitCode = 2;
+  };
+  try {
+    hc = await hookContext(ctx, 'stop');
+    if (hc.skip) return;
+    const { agent, repo, status, file } = hc;
+    const listenS = Number(ctx.flags.timeout ?? ctx.cfg.listenWait ?? DEFAULT_LISTEN_SECONDS);
+    const pending = pendingFor(ctx, hc);
+    if (pending) {
+      wake(handOver(ctx, hc, pending, { background: true }));
+      return syncInBackground(ctx);
+    }
+    hc.presence('waiting');
+    waiting = true;
+    status('listening', { until: Date.now() + listenS * 1000 });
+    syncInBackground(ctx);
+    let beat = Date.now();
+    let superseded = false;
+    const activity = await waitForActivity(ctx, agent, repo.project, {
+      timeoutMs: listenS * 1000,
+      pollMs: 5000,
+      stop: () => superseded,
+      onTick: () => {
+        const cur = readPresence(file);
+        if (!cur || cur.pid !== process.pid) superseded = true; // a newer hook, or the session ended
+        else if (Date.now() - beat >= 15_000) {
+          beat = Date.now();
+          hc.presence('waiting', { since: cur.since });
+        }
+      },
+    });
+    if (superseded) {
+      waiting = false; // not ours any more: leave the file alone
+      return;
+    }
+    if (!activity) {
+      ctx.store.setMeta(`idle:${agent}|${repo.project}`, Date.now());
+      status('idle');
+      return syncInBackground(ctx);
+    }
+    waiting = false;
+    wake(handOver(ctx, hc, { kind: 'news' }, { background: true }));
+    syncInBackground(ctx);
+  } catch {
+    // stay quiet: anything on stderr would reach Claude only with exit 2, which we don't set here
+  } finally {
+    if (waiting && hc?.file) clearPresence(hc.file);
+  }
+}
+
+/**
+ * `ccchat hook end`: the session closed. Its background listener stops (its presence file is
+ * gone), it counts as idle, and `ccchat watch` may start it again. Kept tiny: Claude Code and
+ * Codex give session-end hooks about 1.5 s.
+ */
+async function hookEnd(ctx) {
   claimStdout();
   colorOn = false;
   try {
-    const agent = String(ctx.flags.agent || '').toLowerCase();
-    const adapter = adapterFor(agent);
-    if (/^(0|off|false|no)$/i.test(process.env.CCCHAT_HOOK || '')) return;
-    const input = parseHookInput(await readStdin());
-    const foreign = adapter.foreign(input);
-    if (foreign) return hookLog(`this payload comes from ${foreign}, not ${agent}; ignoring it`);
-    const h = adapter.parse(input);
-    const cwd = h.cwd && fs.existsSync(h.cwd) ? h.cwd : process.cwd();
-    const repo = detectRepo(ctx.flags, ctx.cfg, cwd);
-    Object.assign(ctx, { actor: agent, project: repo.project, repo });
-    recordRepo(ctx.store, repo, agent, h.sessionId);
-    const now = Date.now();
-    writePresence(presenceFile(agent, repo.project, h.sessionId || 'unknown'), {
-      agent, project: repo.project, cwd, session_id: h.sessionId, event: 'prompt', blocks: 0, since: now, state: 'working',
-    });
-    ctx.store.insertEvents([statusEvent(ctx, agent, { state: 'working', session_id: h.sessionId, via: 'prompt' })]);
+    const hc = await hookContext(ctx, 'end');
+    if (hc.skip) return;
+    try {
+      fs.unlinkSync(hc.file);
+    } catch {}
+    ctx.store.setMeta(`idle:${hc.agent}|${hc.repo.project}`, Date.now());
+    hc.status('idle', { text: 'Session closed' });
     syncInBackground(ctx);
+  } catch (err) {
+    hookLog(err instanceof UsageError ? err.message : `error: ${err.message}`);
+  }
+}
+
+/**
+ * `ccchat hook prompt`: you just sent the agent a prompt. Record "working" for the phone and for
+ * `ccchat watch` (which then won't start a second run here), and return at once. When ccchat has
+ * unread news for the agent, say so in one line: Claude Code and Codex add a prompt hook's stdout
+ * to your prompt (Copilot ignores it).
+ */
+async function hookPrompt(ctx) {
+  const emit = claimStdout();
+  colorOn = false;
+  try {
+    const hc = await hookContext(ctx, 'prompt');
+    if (hc.skip) return hookLog(`${hc.skip}; ignoring it`);
+    const { agent, repo, status } = hc;
+    // Your turn (or a run `ccchat watch` started); also tells Claude's background listener to bow out.
+    hc.presence('working', { by: process.env.CCCHAT_DISPATCHED ? 'watch' : HUMAN });
+    status('working', { via: 'prompt' });
+    syncInBackground(ctx);
+    if (agent === HUMAN) return;
+    const unread = relevantEvents(ctx.store, ctx.store.state(), agent, ctx.store.getCursor(agent, repo.project), { project: repo.project, upTo: ctx.store.maxRowid() });
+    if (unread.length) {
+      const ids = unread.map((a) => a.item.id);
+      emit(`(ccchat: ${ids.length} item${ids.length === 1 ? ' has' : 's have'} news for you in ${repo.project}: ${ids.slice(0, 5).join(', ')}${ids.length > 5 ? '…' : ''}. Read them with: ccchat inbox --as ${agent})\n`);
+    }
   } catch (err) {
     hookLog(err instanceof UsageError ? err.message : `error: ${err.message}`);
   }
@@ -1260,12 +1551,13 @@ commands['install-hooks'] = async (ctx) => {
   for (const a of agents) if (!HOOK_AGENTS.includes(a)) throw new UsageError(`--agents: pick from ${HOOK_AGENTS.join(', ')}`);
   const global = !!ctx.flags.global;
   const base = global ? undefined : path.resolve(ctx.flags.dir || ctx.repo.top || '.');
-  const waitSeconds = Number(ctx.flags.timeout ?? ctx.cfg.hookWait ?? DEFAULT_WAIT_SECONDS);
-  if (!(waitSeconds > 0)) throw new UsageError('--timeout must be a number of seconds > 0');
-  // Two hooks per agent: stop (wait for replies) and prompt (report "working" to the phone).
+  const listenSeconds = Number(ctx.flags.timeout ?? ctx.cfg.listenWait ?? DEFAULT_LISTEN_SECONDS);
+  if (!(listenSeconds > 0)) throw new UsageError('--timeout must be a number of seconds > 0');
+  // Three hooks per agent, none of which waits: stop (hand over what is waiting; Claude's also
+  // listens in the background), prompt (report "working"), end (the session closed).
   const results = agents.flatMap((agent) => HOOK_KINDS.map((kind) => {
     try {
-      return installHook(agent, { global, base, waitSeconds, kind, remove: !!ctx.flags.remove, dryRun: !!ctx.flags['dry-run'] });
+      return installHook(agent, { global, base, listenSeconds, kind, remove: !!ctx.flags.remove, dryRun: !!ctx.flags['dry-run'] });
     } catch (err) {
       return { agent, kind, action: 'error', error: err.message };
     }
@@ -1281,13 +1573,18 @@ commands['install-hooks'] = async (ctx) => {
   }
   const touched = (a) => results.some((r) => r.agent === a && (r.action === 'added' || r.action === 'updated'));
   if (touched('codex')) {
-    out.push('', yellow('Codex runs a new or changed hook only after you trust it: open codex' + (global ? '' : ' in this repo') + ', run /hooks and approve the ccchat hooks (Stop and UserPromptSubmit).'));
+    out.push('', yellow('Codex runs a new or changed hook only after you trust it: open codex' + (global ? '' : ' in this repo') + ', run /hooks and approve the ccchat hooks (Stop, UserPromptSubmit and SessionEnd). ccchat doctor shows whether each hook has run yet.'));
     if (!global) out.push(dim('Codex reads .codex/hooks.json only in projects you have trusted.'));
   }
   if (touched('copilot') && !global) out.push(dim('Copilot runs .github/hooks only in folders you have trusted.'));
   if (touched('claude') && !global) out.push(dim('Copilot CLI also runs Stop hooks from .claude/settings.json; the Claude hook notices and stays out of Copilot\'s way.'));
   if (results.some((r) => r.action === 'added' || r.action === 'updated')) {
-    out.push('', `When an agent ends its turn it now waits up to ${waitSeconds}s for new ccchat activity in that repo and continues with it, and it reports working / listening / idle to ccchat (see: ccchat agents). Set CCCHAT_HOOK=off to disable both for one session.`);
+    out.push('',
+      'None of these hooks waits, so what you type always goes straight in. When an agent ends its turn, its stop hook hands it what is ' +
+        'already waiting: news, else its next ready task, else free work in the repo. ' +
+        (agents.some((a) => LISTENS.has(a)) ? `Claude's stop hook also listens in the background (up to ${listenSeconds}s) and wakes Claude when news arrives. ` : '') +
+        (agents.some((a) => !LISTENS.has(a)) ? 'Codex and Copilot can\'t be woken from the background: run ccchat watch to start them when news arrives while they are idle. ' : '') +
+        'Agents report working / listening / idle to ccchat (see: ccchat agents). Set CCCHAT_HOOK=off to disable the hooks for one session.');
   }
   print(ctx, { results }, out.join('\n'));
 };
@@ -1378,20 +1675,27 @@ commands.doctor = async (ctx) => {
       out.push(`           ${red(err.message)}`);
     }
   }
-  // stop and prompt hooks, per agent: repo-level file (this repo) and user-level file
+  // stop, prompt and end hooks, per agent: repo-level file (this repo) and user-level file
   const base = ctx.repo.top || process.cwd();
-  const hooks = {};
-  const promptHooks = {};
+  const hooks = { stop: {}, prompt: {}, end: {} };
+  const labels = { stop: 'stop hook:', prompt: 'prompt:', end: 'end:' };
+  const anyGlobal = (agent) => HOOK_KINDS.some((k) => (hooks[k][agent] || []).some((w) => w.global && !w.error));
   for (const kind of HOOK_KINDS) {
     for (const agent of HOOK_AGENTS) {
       const where = hookStatus(agent, { base, kind });
-      (kind === 'stop' ? hooks : promptHooks)[agent] = where;
+      hooks[kind][agent] = where;
       const ok = where.filter((w) => !w.error);
-      const label = ok.length
-        ? green('installed') + dim(' (' + ok.map((w) => `${w.global ? 'global' : 'repo'} ${w.file}${w.timeout ? ', ' + w.timeout + 's' : ''}`).join('; ') + ')')
-        : yellow('not installed') + dim(` (ccchat install-hooks --agents ${agent}${kind === 'prompt' && hooks[agent]?.some((w) => w.global && !w.error) ? ' --global' : ''})`);
+      const ran = Number(ctx.store.getMeta(`hookran:${agent}:${kind}`, 0));
+      const fix = dim(` (ccchat install-hooks --agents ${agent}${anyGlobal(agent) ? ' --global' : ''})`);
+      let label = yellow('not installed') + fix;
+      if (ok.length) {
+        label = green('installed') + dim(' (' + ok.map((w) => `${w.global ? 'global' : 'repo'} ${w.file}${w.background ? ', in the background' : ''}`).join('; ') + ')');
+        // An entry from before the hooks stopped waiting: harmless now (the hook returns at once), but reinstall for the rest.
+        if (ok.some((w) => !w.current)) label += yellow(` · old entry, reinstall${LISTENS.has(agent) && kind === 'stop' ? ' so it listens in the background' : ''}`) + fix;
+        else label += ran ? dim(` · last ran ${age(ran)} ago`) : yellow(" · hasn't run on this machine yet") + (agent === 'codex' ? dim(' (in Codex, approve it with /hooks)') : '');
+      }
       const errs = where.filter((w) => w.error).map((w) => red(' ' + w.error)).join('');
-      out.push(`${agent === HOOK_AGENTS[0] ? (kind === 'stop' ? 'stop hook:' : 'prompt:').padEnd(11) : '           '}${agent.padEnd(8)} ${label}${errs}`);
+      out.push(`${agent === HOOK_AGENTS[0] ? labels[kind].padEnd(11) : '           '}${agent.padEnd(8)} ${label}${errs}`);
     }
   }
   const watchAgents = list([ctx.cfg.watchAgents || '']);
@@ -1401,9 +1705,10 @@ commands.doctor = async (ctx) => {
   const sessions = listPresence().filter((p) => p.state);
   for (const p of sessions) {
     const live = p.state === 'waiting' && pidAlive(p.pid);
-    out.push(`session:   ${p.agent} ${p.state === 'waiting' ? (live ? green('listening') : dim('interrupted')) : cyan('working')} in ${p.project} ${dim(age(p.heartbeat) + ' ago' + (p.session_id ? ' · ' + p.session_id : ''))}`);
+    const label = p.state === 'open' ? cyan('heartbeat') + dim(` (every ${p.ttl}s)`) : p.state === 'waiting' ? (live ? green('listening') : dim('interrupted')) : cyan('working');
+    out.push(`session:   ${p.agent} ${label} in ${p.project} ${dim(age(p.heartbeat) + ' ago' + (p.session_id ? ' · ' + p.session_id : ''))}`);
   }
-  if (ctx.flags.json) return print(ctx, { version: VERSION, actor: ctx.actor, project: ctx.project, hooks, promptHooks, watch: watching ? wl : null, sessions });
+  if (ctx.flags.json) return print(ctx, { version: VERSION, actor: ctx.actor, project: ctx.project, hooks: hooks.stop, promptHooks: hooks.prompt, endHooks: hooks.end, watch: watching ? wl : null, sessions });
   print(ctx, null, out.join('\n'));
 };
 commands.whoami = commands.doctor;
@@ -1459,11 +1764,15 @@ IDENTITY   --as claude|codex|copilot|me   (claude is auto-detected inside Claude
 
 CREATE     ccchat question "title" [-m body] [--to me] [-f file.md]... [--depends-on ID]... [--blocking]
            ccchat decision "title" --option "A" --option "B" [-m context] [--to me]
+             --look -f a.png -f b.png   a choice about how something looks: pictures required
+             questions, decisions and blockers that look like an open one are refused (it is
+             named; reply there). --new opens it anyway
            ccchat blocker  "title" [-m details] [--to me]
            ccchat task     "title" --to codex [-m details]          (alias: todo)
            ccchat note     "title" --to all   [-m details]
              common flags: --priority low|normal|high|urgent  --tag x  --body-file x.md  -m -  (read stdin)
                            --blocks ID  (the new item blocks an existing one)  --plan ID  (part of a plan)
+                           --after ID  (queue it behind another item; same as --depends-on)
 
 READ       ccchat inbox [--peek] [--all-projects]       what's new + what's waiting on you
            ccchat list [--status open|closed|all] [--kind k] [--waiting-on who] [--mine] [--all-projects]
@@ -1472,6 +1781,8 @@ READ       ccchat inbox [--peek] [--all-projects]       what's new + what's wait
 
 RESPOND    ccchat reply ID -m "text" [-f file] [--resolve]
            ccchat resolve ID [-m "answer / decision / summary"] [--option N]   (aliases: answer, decide, done)
+                  [--commit SHA [--branch B]]   the commit that did it (checked here; shown as ready to merge)
+           ccchat progress ID "ported 3 of 5"   the item's progress line: shown, folded, wakes nobody
            ccchat start ID | cancel ID | reopen ID
            ccchat set ID [--to a,b] [--priority p] [--status s] [--title t]
            ccchat link ID --depends-on OTHER | --blocks OTHER       (ccchat unlink ... to remove)
@@ -1499,20 +1810,24 @@ STATUS     ccchat agents [--here]            each agent: working / listening / i
            ccchat status "text" [--item ID] [--idle]
                                              set your own line (agents; 500 chars; wakes nobody).
                                              "ccchat start ID" sets it too. No text: same as agents
+           ccchat heartbeat [--ttl 600]      a session without hooks (an app) that checks ccchat on a
+                                             timer: run it from each check, so watch knows it is open
 
-WAKE-UP    ccchat install-hooks [--agents claude,codex,copilot] [--global] [--timeout 600] [--remove] [--dry-run]
-                                             stop hook: an agent that ends its turn keeps listening for up to
-                                             --timeout seconds and continues when activity for it arrives;
-                                             prompt hook: reports "working" when you send the agent a prompt
-           ccchat hook stop|prompt --agent NAME  what the hooks run (read the tool's JSON on stdin)
+WAKE-UP    ccchat install-hooks [--agents claude,codex,copilot] [--global] [--remove] [--dry-run]
+                                             none of the hooks waits. stop: at the end of a turn, hand the agent
+                                             its news, else its next ready task, else free work (Claude's also
+                                             listens in the background and wakes Claude). prompt: "working".
+                                             end: the session closed
+           ccchat hook stop|prompt|end --agent NAME  what the hooks run (read the tool's JSON on stdin)
            ccchat watch --agents codex[,..] [--once] [--dry-run] [--backlog]
-                                             start an agent headless when work lands for it in a repo where
-                                             none of its sessions is open (templates: watchCommands.<agent>)
+                                             start an idle agent headless (resuming its last session) when
+                                             work lands for it, only in its own folder and never while one
+                                             of its sessions is busy or listening (watchCommands.<agent>)
 
 SYSTEM     ccchat serve [--port 7420]        local web UI + graph at http://127.0.0.1:7420 (also syncs)
            ccchat sync [--watch]             push/pull with your Cloudflare Worker
            ccchat config [set <key> <value>] remote, accessClientId, accessClientSecret, token, project,
-                                             hookWait, watchAgents, watchDebounce, watchCommands.<agent>
+                                             listenWait, watchAgents, watchDebounce, watchCommands.<agent>
            ccchat install-skills [--global]  write SKILL.md for Claude, Codex and Copilot into this repo
            ccchat doctor                     connection, stop and prompt hooks per agent, watch, open sessions
 

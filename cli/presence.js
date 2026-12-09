@@ -3,11 +3,14 @@
 // Plain files under ~/.ccchat/sessions, so any process (a stop hook, `ccchat watch`,
 // a second watch by mistake) can see them without touching the database.
 //
-//   <agent>@<project>@<session>.json   written by `ccchat hook stop`
-//       state "waiting": the hook is blocking the agent's stop, listening for activity.
-//                        Alive while its pid runs and its heartbeat is fresh.
-//       state "working": the hook handed activity to the agent, which is now working.
+//   <agent>@<project>@<session>.json   written by the hooks (`ccchat hook stop|prompt|end`)
+//       state "waiting": Claude's background listener (`hook stop --listen`) is waiting for
+//                        activity. Alive while its pid runs and its heartbeat is fresh.
+//       state "working": the agent is on a turn: you prompted it, or a hook handed it work.
 //                        Counts as open until the heartbeat is busyMs old.
+//   <agent>@<project>@heartbeat-<folder>.json   written by `ccchat heartbeat`
+//       state "open":    a session without hooks (an app) checks ccchat on a timer.
+//                        Counts as open (listening) for its ttl seconds.
 //   dispatch@<agent>@<project>.lock    held by `ccchat watch` while a headless run it
 //                                       started for that agent + repo is going.
 //   watch.lock                          one `ccchat watch` per machine.
@@ -64,6 +67,9 @@ export function clearPresence(file, pid = process.pid) {
   return true;
 }
 
+/** One presence file's record, or null. */
+export const readPresence = (file) => readJson(file);
+
 export function listPresence({ agent, project } = {}) {
   let names = [];
   try {
@@ -87,6 +93,10 @@ export function listPresence({ agent, project } = {}) {
 export function openSession(agent, project, { now = Date.now(), busyMs = 20 * 60_000, staleMs = 90_000, alive = pidAlive } = {}) {
   for (const p of listPresence({ agent, project })) {
     const age = now - Number(p.heartbeat || 0);
+    if (p.state === 'open') {
+      if (age < (Number(p.ttl) || 600) * 1000) return { ...p, why: 'listening (its heartbeat)' };
+      continue;
+    }
     if (p.state === 'waiting' && age < staleMs && alive(p.pid)) return { ...p, why: 'listening' };
     if (age < busyMs) return { ...p, why: p.state === 'working' ? 'working' : 'interrupted' };
   }
