@@ -583,33 +583,82 @@ commands.attach = async (ctx, id, ...files) => {
 commands.file = async (ctx, id) => {
   if (!id) throw new UsageError('usage: ccchat file <attachment-id> [-o path]');
   const aid = normalizeId(id);
-  let row = ctx.store.getAttachment(aid);
-  if (!row?.content) {
+  let meta = ctx.store.state().attachments.get(aid);
+  if (!meta && !ctx.store.getAttachment(aid)?.content) {
     await maybeSync(ctx);
-    const meta = ctx.store.state().attachments.get(aid);
+    meta = ctx.store.state().attachments.get(aid);
     if (!meta) throw new UsageError(`no attachment ${aid}`);
-    if (!ctx.cfg.remote) throw new UsageError(`attachment ${aid} content is not on this machine and no remote is configured`);
-    const content = await fetchAttachment(ctx.store, ctx.cfg, aid);
-    ctx.store.putAttachment({ ...meta, content }, { pushed: true });
-    row = ctx.store.getAttachment(aid);
   }
+  // A picture printed to a terminal is noise: save it and give the path to open instead.
+  if (!ctx.flags.out && meta && isImageMeta(meta)) {
+    const file = await savedImage(ctx, meta, { strict: true });
+    return print(ctx, { ok: true, path: file }, file);
+  }
+  const content = await attachmentContent(ctx, meta || { id: aid }, { strict: true });
   if (ctx.flags.out) {
-    fs.writeFileSync(ctx.flags.out, row.content);
-    print(ctx, { ok: true, path: ctx.flags.out }, `wrote ${ctx.flags.out} (${fmtSize(row.content.length)})`);
-  } else process.stdout.write(row.content);
+    fs.writeFileSync(ctx.flags.out, content);
+    print(ctx, { ok: true, path: ctx.flags.out }, `wrote ${ctx.flags.out} (${fmtSize(content.length)})`);
+  } else process.stdout.write(content);
 };
+
+const isImageMeta = (a) => /^image\/(png|jpe?g|gif|webp)$/.test(a?.mime || '');
+
+/**
+ * An attachment's bytes: from this machine, else fetched from the remote and kept.
+ * Returns null when they can't be had, or throws a UsageError saying why when `strict`.
+ */
+async function attachmentContent(ctx, a, { strict = false } = {}) {
+  const row = ctx.store.getAttachment(a.id);
+  if (row?.content) return row.content;
+  if (!ctx.cfg.remote) {
+    if (strict) throw new UsageError(`attachment ${a.id} content is not on this machine and no remote is configured`);
+    return null;
+  }
+  try {
+    const content = await fetchAttachment(ctx.store, ctx.cfg, a.id);
+    ctx.store.putAttachment({ ...a, content }, { pushed: true });
+    return ctx.store.getAttachment(a.id).content;
+  } catch (err) {
+    if (strict) throw err;
+    return null;
+  }
+}
+
+/**
+ * Save an image attachment under ~/.ccchat/files and return its path, so an agent can open
+ * the picture with its own image tool. Null when the picture isn't available (offline).
+ */
+async function savedImage(ctx, a, opts) {
+  const file = path.join(ctx.store.dir, 'files', `${a.id}-${a.name.replace(/[^\w.-]+/g, '_').slice(-100)}`);
+  if (fs.existsSync(file) && fs.statSync(file).size === a.size) return file;
+  const content = await attachmentContent(ctx, a, opts);
+  if (!content) return null;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+  return file;
+}
 
 async function loadAttachmentText(ctx, a) {
   if (!/^(text\/|application\/json)/.test(a.mime) && !/\.(md|txt|json|ya?ml|toml|csv|diff|patch|log)$/i.test(a.name)) return null;
-  let row = ctx.store.getAttachment(a.id);
-  if (!row?.content && ctx.cfg.remote) {
-    try {
-      const content = await fetchAttachment(ctx.store, ctx.cfg, a.id);
-      ctx.store.putAttachment({ ...a, content }, { pushed: true });
-      row = ctx.store.getAttachment(a.id);
-    } catch {}
-  }
-  return row?.content ? row.content.toString('utf8') : null;
+  const content = await attachmentContent(ctx, a);
+  return content ? content.toString('utf8') : null;
+}
+
+/** After a message in the news: the files it came with, by id and name. */
+function filesNote(ids, state) {
+  const files = ids.map((id) => state.attachments.get(id) || { id, name: '' });
+  return dim(`  [files: ${files.map((a) => `${a.id}${a.name ? ' ' + a.name : ''}`).join(', ')}]`);
+}
+/** Pictures among one item's news, sent with a message or attached on their own. */
+const imagesIn = (events, state) => events.reduce((n, e) =>
+  n + (e.type === 'message.add' ? (e.data.attachments || []).filter((id) => isImageMeta(state.attachments.get(id))).length
+    : e.type === 'attachment.add' && isImageMeta(e.data) ? 1 : 0), 0);
+/** Said once under an item's news: a screenshot is often the clearest part of a report. */
+function imageNudge(events, state, itemId) {
+  const n = imagesIn(events, state);
+  if (!n) return [];
+  const it = n === 1 ? 'it' : 'them';
+  return [yellow(`  ${n === 1 ? 'An image is' : n + ' images are'} attached. Look at ${it} before you answer: ccchat show ${itemId} saves ${it} and prints the path${n === 1 ? '' : 's'}.`)];
 }
 
 commands.show = async (ctx, id) => {
@@ -617,11 +666,17 @@ commands.show = async (ctx, id) => {
   await maybeSync(ctx);
   const state = ctx.store.state();
   const item = getItem(state, id);
+  // Pictures are saved on this machine so an agent can open them: a screenshot of what is wrong
+  // says more than the text around it.
+  const images = {};
+  for (const a of item.attachments.filter(isImageMeta)) images[a.id] = await savedImage(ctx, a);
   if (ctx.flags.json) {
     const files = {};
     if (ctx.flags.files) for (const a of item.attachments) files[a.id] = await loadAttachmentText(ctx, a);
-    return print(ctx, { item: itemJson(item), messages: item.messages, files });
+    return print(ctx, { item: itemJson(item), messages: item.messages, files, images });
   }
+  const imageLines = (ids) => ids.filter((aid) => aid in images).map((aid) =>
+    images[aid] ? `  image: ${images[aid]}` : dim(`  image ${aid} isn't on this machine yet (offline?): ccchat file ${aid}`));
   const out = [];
   const k = KINDS[item.kind];
   out.push(`${bold(item.id)} · ${k.label} · ${statusColor(item)} · ${item.priority}${item.blocking ? ' · ' + red('blocking') : ''} · ${cyan(item.project)}${item.branch ? dim(' @ ' + item.branch) : ''}`);
@@ -638,6 +693,9 @@ commands.show = async (ctx, id) => {
   if (item.progress && !item.closed) out.push(`progress:   ${item.progress.text} ${dim('(' + item.progress.by + ', ' + age(item.progress.ts) + ' ago)')}`);
   if (item.commit) out.push(`commit:     ${bold(item.commit.sha.slice(0, 9))}${item.commit.branch ? ' on ' + item.commit.branch : ''}${item.commit.subject ? dim(' · ' + item.commit.subject) : ''}${item.status === 'resolved' ? green('  ready to merge') : ''}`);
   if (item.body) out.push('\n' + indent(item.body, '  '));
+  // the item's own pictures (the ones no message carries) go under its body
+  const bodyImages = imageLines(item.attachments.filter((a) => !a.message_id || !state.messages.has(a.message_id)).map((a) => a.id));
+  if (bodyImages.length) out.push((item.body ? '' : '\n') + bodyImages.join('\n'));
   if (ctx.flags.files) {
     for (const a of item.attachments) {
       const text = await loadAttachmentText(ctx, a);
@@ -660,12 +718,14 @@ commands.show = async (ctx, id) => {
         continue;
       }
       const files = m.attachments.length ? dim(`  [files: ${m.attachments.join(', ')}]`) : '';
-      out.push(`${bold(m.author)} ${dim(age(m.ts) + ' ago')}${m.dispatched ? dim(' · in a run ccchat watch started') : ''}${files}\n${indent(m.body, '  ')}`);
+      const shots = imageLines(m.attachments);
+      out.push(`${bold(m.author)} ${dim(age(m.ts) + ' ago')}${m.dispatched ? dim(' · in a run ccchat watch started') : ''}${files}${m.body ? '\n' + indent(m.body, '  ') : ''}${shots.length ? '\n' + shots.join('\n') : ''}`);
     }
   }
+  if (Object.values(images).some(Boolean)) out.push(yellow(`\nOpen each image path above to see the picture${Object.keys(images).length === 1 ? '' : 's'}.`));
   if (item.closed) out.push('\n' + green(`✓ ${statusLabel(item)} by ${item.resolved_by} ${age(item.resolved_at)} ago`) + (item.resolution ? `: ${item.resolution}` : ''));
   else out.push('\n' + (item.waiting_on.length ? `waiting on: ${bold(item.waiting_on.join(', '))}` : dim('not waiting on anyone')) + (item.is_blocked ? red(`  · blocked by ${item.blocked_by.join(', ')}`) : ''));
-  if (!item.attachments.length || ctx.flags.files) {} else out.push(dim(`read files inline with: ccchat show ${item.id} --files`));
+  if (!ctx.flags.files && item.attachments.some((a) => !isImageMeta(a))) out.push(dim(`read files inline with: ccchat show ${item.id} --files`));
   out.push(dim('next: ' + nextSteps(item, ctx.actor).join('  |  ')));
   print(ctx, null, out.join('\n'));
 };
@@ -692,7 +752,7 @@ function describeEvent(e, state) {
   const d = e.data;
   switch (e.type) {
     case 'item.create': return `${bold(e.actor)} opened ${KINDS[d.kind].label.toLowerCase()}${d.body ? ':\n' + indent(d.body, '    ') : ''}${d.options?.length ? '\n    options: ' + d.options.map((o, i) => `${i + 1}) ${o}`).join('  ') : ''}`;
-    case 'message.add': return `${bold(e.actor)}: ${d.body.includes('\n') ? '\n' + indent(d.body, '    ') : d.body}${d.attachments?.length ? dim('  [files: ' + d.attachments.join(', ') + ']') : ''}`;
+    case 'message.add': return `${bold(e.actor)}: ${d.body.includes('\n') ? '\n' + indent(d.body, '    ') : d.body}${d.attachments?.length ? filesNote(d.attachments, state) : ''}`;
     case 'item.update': {
       const s = d.set;
       if (e._via) return green(`${e._via} was ${s.status} by ${e.actor}${s.resolution ? ': ' + s.resolution : ''}`);
@@ -743,6 +803,7 @@ function inboxReport(ctx, actor, project, { advance = true, via = 'ccchat inbox'
     for (const { item, events } of activity) {
       out.push(`\n${bold(item.id)} ${item.title} ${dim('[' + statusLabel(item) + ']')}`);
       for (const e of events) out.push(indent(describeEvent(e, state), '  '));
+      out.push(...imageNudge(events, state, item.id));
     }
   }
   const rest = waiting.filter((i) => !pinged.includes(i));
@@ -1187,6 +1248,7 @@ commands.wait = async (ctx, id) => {
       if (ctx.flags.json) return print(ctx, { done: it.closed, item: itemJson(it), events: fresh?.events || [] });
       const out = [`${bold(it.id)} ${it.title} → ${statusColor(it)}`];
       for (const e of fresh?.events || []) out.push(indent(describeEvent(e, state), '  '));
+      out.push(...imageNudge(fresh?.events || [], state, it.id));
       if (it.closed && it.resolution) out.push(green(`resolution: ${it.resolution}`));
       out.push(dim('next: ' + nextSteps(it, actor).join('  |  ')));
       return print(ctx, null, out.join('\n'));

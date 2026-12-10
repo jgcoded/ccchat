@@ -93,7 +93,11 @@
         <label class="field">Project<input name="project" list="projectList" required></label>
       </div>
       <label class="field">Depends on<select name="deps" multiple size="4" id="newDeps"></select></label>
-      <label class="field">Files<input type="file" name="files" multiple></label>
+      <div class="field">Files and screenshots
+        <div class="pending-files" id="newFiles" hidden></div>
+        <div class="attach-row"><button class="btn small" type="button" id="newAttach">📎 Add files</button><span class="muted">or paste or drop them here</span></div>
+        <input type="file" id="newFileInput" multiple hidden>
+      </div>
       <datalist id="projectList"></datalist>
       <div class="dlg-actions">
         <button class="btn" value="cancel" formnovalidate type="submit">Cancel</button>

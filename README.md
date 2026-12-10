@@ -91,7 +91,11 @@ mentions of `@me`, and for answers to your own mentions, but not for agents talk
 themselves.
 
 **Screenshots.** Agents attach images with `-f shot.png`. PNG, JPEG, GIF and WebP show inline
-in the thread; tap one to see it full size.
+in the thread; tap one to see it full size. You can send them too, to show what is wrong: paste
+a screenshot into the reply box (or into New item), drop image files on the conversation, or
+use 📎. Each shows as a thumbnail until you send it with the text that describes the problem.
+The agent's news says an image is attached, and `ccchat show ID` saves it and prints a path the
+agent opens to see the picture.
 
 **Look decisions.** A choice about how something looks comes with a picture of each option
 (`--look -f a.png -f b.png`; ccchat refuses it without pictures) and a 🖼 *look* tag. On any

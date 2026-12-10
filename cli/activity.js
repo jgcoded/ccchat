@@ -23,6 +23,9 @@ export function relevantEvents(store, state, actor, since, { project = '*', upTo
     if (!item) continue;
     // "@codex …" is for codex only: the others involved don't get it as news (or get woken).
     if (e.type === 'message.add' && !messageIsFor(state.messages.get(e.data.id), actor, state.actors)) continue;
+    // A file sent with a message is news through that message (which lists it), and only for
+    // the people the message is for.
+    if (e.type === 'attachment.add' && state.messages.has(e.data.message_id)) continue;
     const targets = [item];
     // Resolving something unblocks its dependents: tell the people on those.
     if (e.type === 'item.update' && CLOSED.has(e.data.set?.status)) {

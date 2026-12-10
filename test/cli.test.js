@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { repoFromRemote, parseArgs } from '../cli/ccchat.js';
+import { makeEvent, newAttachmentId, newMessageId } from '../web/model.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'ccchat.js');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccchat-test-'));
@@ -135,4 +136,42 @@ test('two machines sync through a server, attachments included', async () => {
   await cc(homeB, ['reply', n.id, '-m', 'ack from B', '--as', 'copilot']);
   const shown = await json(homeA, ['show', n.id]);
   assert.equal(shown.messages.at(-1).body, 'ack from B');
+});
+
+test('a screenshot sent from the web UI reaches the agent as a picture it can open', async () => {
+  const remote = `http://127.0.0.1:${PORT}`;
+  const q = (await json(homeA, ['question', 'Does the lawn edge look right?', '--as', 'claude'])).item.id;
+  await cc(homeA, ['sync']);
+  // what the web UI does when you paste a screenshot and send it with a line of text
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const aid = newAttachmentId();
+  const mid = newMessageId();
+  const name = 'screenshot-2026-12-09-171200.png';
+  const put = await fetch(`${remote}/api/attachments/${aid}?${new URLSearchParams({ item_id: q, name, mime: 'image/png' })}`, { method: 'PUT', body: png });
+  assert.equal(put.status, 200);
+  const ts = Date.now();
+  const events = [
+    makeEvent('me', 'message.add', { id: mid, item_id: q, body: 'This yellow dashed line should not be there', attachments: [aid] }, ts),
+    makeEvent('me', 'attachment.add', { id: aid, item_id: q, message_id: mid, name, mime: 'image/png', size: png.length }, ts + 1),
+  ];
+  const posted = await fetch(`${remote}/api/events`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ events }) });
+  assert.equal(posted.status, 200);
+
+  // The news names the picture once, with the message, and says how to see it.
+  const inboxJson = await json(homeA, ['inbox', '--as', 'claude', '--peek']);
+  const news = (await cc(homeA, ['inbox', '--as', 'claude'])).out;
+  assert.match(news, /This yellow dashed line/);
+  assert.match(news, new RegExp(`An image is attached\\. Look at it before you answer: ccchat show ${q}`));
+  assert.doesNotMatch(news, /me attached/);
+  assert.ok(!inboxJson.new_activity.flatMap((a) => a.events).some((e) => e.type === 'attachment.add'));
+
+  // show saves it on this machine and prints the path, under the message it came with
+  const shown = (await cc(homeA, ['show', q])).out;
+  const file = shown.match(/image: (.+)$/m)?.[1];
+  assert.ok(file, shown);
+  assert.deepEqual(fs.readFileSync(file), png);
+  assert.ok(shown.indexOf('This yellow dashed line') < shown.indexOf('image: '));
+  assert.equal((await json(homeA, ['show', q])).images[aid], file);
+  // and `ccchat file` gives the path for a picture instead of printing its bytes
+  assert.equal((await cc(homeA, ['file', aid])).out.trim(), file);
 });

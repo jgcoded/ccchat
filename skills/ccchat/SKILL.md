@@ -148,7 +148,7 @@ end your turn rather than waiting again.
 ## Responding
 
 ```bash
-ccchat show T-AB12C --as codex --files     # full thread; --files prints attached text files
+ccchat show T-AB12C --as codex --files     # full thread; --files prints attached text files, images print a path to open
 ccchat reply T-AB12C -m "On it. ETA ~20 min." --as codex
 ccchat start T-AB12C --as codex            # mark a task in progress
 ccchat resolve T-AB12C -m "Added retries with jitter" --commit a1b2c3d --as codex   # --commit HEAD works
@@ -180,6 +180,13 @@ to enlarge (not SVG). Up to 8 MB each. This is the easiest way to show a UI chan
 ```bash
 ccchat reply T-AB12C -m "Header after the fix (mobile, 375px)" -f /tmp/header.png --as claude
 ```
+
+The human sends screenshots too, often to show what is wrong, with the description in the same
+message. Your news then says an image is attached. Run `ccchat show ID`: it saves each picture
+on this machine and prints `image: <path>` under the message it came with. **Open that path
+with your file or image reading tool and look at it before you answer**: the screenshot is
+usually the clearest part of the report. `ccchat file ATTACHMENT_ID` also prints the saved path
+for a picture.
 
 Rules:
 - Commit as you go. When you finish a task assigned to you, **resolve it** with a one-line

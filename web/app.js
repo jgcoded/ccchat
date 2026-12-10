@@ -1,14 +1,14 @@
 import {
   KINDS, HUMAN, AGENTS, CLOSED, PRIORITIES, buildState, makeEvent, newItemId, newMessageId, newAttachmentId,
   byImpact, age, statusLabel, expandTo, parseMentions, agentNames, agentStatus, AGENT_STATE_LABELS,
-  ownersOf, plansOf, planStatus, pingEvents, pingInfo, pingsFor, pingProject, pingHint, LOOK_TAG, SHOW_ME_TEXT,
+  ownersOf, plansOf, planStatus, pingEvents, pingInfo, pingsFor, pingProject, pingHint, LOOK_TAG, SHOW_ME_TEXT, LIMITS,
 } from './model.js';
 import { markdown, esc } from './md.js';
 import { Graph } from './graph.js';
 
 // ------------------------------------------------------------------ state
 
-const REPLY_PLACEHOLDER = 'Reply… (markdown, @codex to send it to just codex, ⌘/Ctrl+Enter to send)';
+const REPLY_PLACEHOLDER = 'Reply… (markdown, paste or drop screenshots, @codex to send it to just codex, ⌘/Ctrl+Enter to send)';
 const $ = (s, el = document) => el.querySelector(s);
 const S = {
   events: [],
@@ -30,7 +30,8 @@ const S = {
   token: localStorage.getItem('token') || '',
   me: null,
   drafts: new Map(),
-  pendingFiles: [],
+  pendingFiles: [], // files waiting in the reply box
+  newFiles: [], // files waiting in the New item dialog
   editing: false,
   files: new Map(), // attachment id -> {url, text, mime}
   seen: JSON.parse(localStorage.getItem('seen') || '{}'),
@@ -119,15 +120,107 @@ async function post(events) {
 async function uploadFiles(itemId, messageId, files, ts) {
   const evs = [];
   let i = 0;
-  for (const f of files) {
-    if (f.size > 1_500_000) throw new Error(`${f.name} is larger than 1.5 MB`);
+  for (const raw of files) {
+    const f = await fitImage(raw);
+    if (f.size > LIMITS.attachment) throw new Error(`${f.name} is ${fmtSize(f.size)}; the limit is ${fmtSize(LIMITS.attachment)}`);
     const id = newAttachmentId();
     const mime = f.type || 'application/octet-stream';
     const q = new URLSearchParams({ item_id: itemId, name: f.name, mime });
     await api(`/api/attachments/${id}?${q}`, { method: 'PUT', body: f });
+    // the picture you just sent shows at once, from your own copy
+    if (isImage({ mime })) S.files.set(id, { url: URL.createObjectURL(f), text: null });
     evs.push(makeEvent(HUMAN, 'attachment.add', { id, item_id: itemId, message_id: messageId, name: f.name, mime, size: f.size }, ts + ++i));
   }
   return evs;
+}
+
+// A screenshot over the size limit (a 4K PNG can be) is re-encoded smaller instead of refused.
+async function fitImage(f) {
+  if (f.size <= LIMITS.attachment || !/^image\/(png|jpe?g|webp)$/.test(f.type)) return f;
+  const img = await createImageBitmap(f);
+  for (const scale of [1, 0.75, 0.5, 0.35]) {
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width * scale);
+    c.height = Math.round(img.height * scale);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/webp', 0.9));
+    if (blob && blob.size <= LIMITS.attachment) {
+      return new File([blob], f.name.replace(/\.\w+$/, '') + (blob.type === 'image/webp' ? '.webp' : '.png'), { type: blob.type });
+    }
+  }
+  return f;
+}
+
+// ------------------------------------------------------------------ files waiting to be sent
+// Pasted or dropped files wait as previews (a thumbnail for a picture) until you send. Each
+// preview has an object URL, released when the file is removed or sent.
+
+const previewUrls = new WeakMap();
+function previewUrl(f) {
+  let u = previewUrls.get(f);
+  if (!u) previewUrls.set(f, (u = URL.createObjectURL(f)));
+  return u;
+}
+function dropPreviews(files) {
+  for (const f of files) {
+    const u = previewUrls.get(f);
+    if (u) URL.revokeObjectURL(u);
+    previewUrls.delete(f);
+  }
+}
+
+// Browsers call a pasted screenshot "image.png": give it a name that says when it was taken.
+function namePasted(files) {
+  const d = new Date();
+  const p = (x) => String(x).padStart(2, '0');
+  const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  return [...files].map((f, n) => {
+    if (!f.type.startsWith('image/') || (f.name && !/^image\.\w+$/i.test(f.name))) return f;
+    const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace(/\+.*/, '');
+    return new File([f], `screenshot-${stamp}${files.length > 1 ? '-' + (n + 1) : ''}.${ext}`, { type: f.type, lastModified: f.lastModified });
+  });
+}
+
+function pendingHtml(files, attr) {
+  return files.map((f, n) => isImage({ mime: f.type })
+    ? `<span class="pend"><img src="${previewUrl(f)}" alt="${esc(f.name)}" title="${esc(f.name)} · ${fmtSize(f.size)}"><button class="x" ${attr}="${n}" type="button" aria-label="Remove ${esc(f.name)}" title="Remove">×</button></span>`
+    : `<span class="dep">📎 ${esc(f.name)} <span class="muted">${fmtSize(f.size)}</span><button class="x" ${attr}="${n}" type="button" aria-label="Remove ${esc(f.name)}" title="Remove">×</button></span>`).join('');
+}
+
+function addPending(files) {
+  if (!files.length) return;
+  S.pendingFiles.push(...namePasted(files));
+  renderPending();
+  $('#reply')?.focus();
+}
+function clearPending() {
+  dropPreviews(S.pendingFiles);
+  S.pendingFiles = [];
+  renderPending();
+}
+
+/** Files in a paste: a copied screenshot has no text, so nothing else should be pasted. */
+function pastedFiles(e) {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length && !e.clipboardData.getData('text/plain')) e.preventDefault();
+  return files;
+}
+
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+/** Let `el` take dropped files, outlined while something is dragged over it. */
+function dropZone(el, onFiles) {
+  let depth = 0;
+  el.addEventListener('dragenter', (e) => { if (hasFiles(e)) { depth++; el.classList.add('dropping'); } });
+  el.addEventListener('dragleave', (e) => { if (hasFiles(e) && --depth <= 0) { depth = 0; el.classList.remove('dropping'); } });
+  el.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+  el.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    depth = 0;
+    el.classList.remove('dropping');
+    onFiles([...e.dataTransfer.files]);
+  });
 }
 
 let ws = null;
@@ -204,13 +297,22 @@ function threadScroller() {
   return matchMedia('(max-width: 760px)').matches ? $('#thread') : $('#tBody');
 }
 let stickBottom = true;
+let seenHeight = 0; // the thread's height when we last scrolled it or saw it scroll
 function scrollThread(force) {
   const el = threadScroller();
   if (el && (force || stickBottom)) el.scrollTop = el.scrollHeight;
+  if (el) seenHeight = el.scrollHeight;
 }
 document.addEventListener('scroll', (e) => {
   const el = threadScroller();
-  if (e.target === el) stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  if (e.target !== el) return;
+  // A scroll that comes with a new height is the thread changing under the reader (a picture
+  // taking its height, a re-render), not the reader scrolling up: keep following the bottom.
+  if (el.scrollHeight !== seenHeight) {
+    seenHeight = el.scrollHeight;
+    if (stickBottom) return scrollThread(true);
+  }
+  stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
 }, true);
 
 const SIDE_VIEWS = ['graph', 'tasks', 'agents'];
@@ -310,11 +412,11 @@ function ensureThreadShell() {
   if ($('#tHead', t)) return;
   t.innerHTML = `<div class="head" id="tHead"></div><div class="scroll" id="tBody"></div>
   <div class="composer" id="tComposer">
-    <div class="pending-files" id="pendingFiles"></div>
+    <div class="pending-files" id="pendingFiles" hidden></div>
     <div class="mention-row" id="mentionRow"></div>
     <textarea id="reply" rows="1" placeholder="${REPLY_PLACEHOLDER}"></textarea>
     <div class="row">
-      <button class="btn small" type="button" id="attachBtn" title="Attach files">📎</button>
+      <button class="btn small" type="button" id="attachBtn" title="Attach files or screenshots (you can also paste or drop them here)" aria-label="Attach files">📎</button>
       <input type="file" id="fileInput" multiple hidden>
       <span class="waiting grow" id="waitingNote"></span>
       <button class="btn small ok" type="button" id="sendResolve"></button>
@@ -329,14 +431,19 @@ function ensureThreadShell() {
     renderMentionRow();
   });
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendReply(false); } });
+  ta.addEventListener('paste', (e) => addPending(pastedFiles(e)));
   $('#send').onclick = () => sendReply(false);
   $('#sendResolve').onclick = () => sendReply(true);
   $('#attachBtn').onclick = () => $('#fileInput').click();
-  $('#fileInput').onchange = (e) => { S.pendingFiles.push(...e.target.files); e.target.value = ''; renderPending(); };
+  $('#fileInput').onchange = (e) => { addPending([...e.target.files]); e.target.value = ''; };
 }
 
 function renderPending() {
-  $('#pendingFiles').innerHTML = S.pendingFiles.map((f, i) => `<span class="dep">📎 ${esc(f.name)} <button class="x" data-unpend="${i}" type="button">×</button></span>`).join('');
+  const el = $('#pendingFiles');
+  if (!el) return;
+  el.innerHTML = pendingHtml(S.pendingFiles, 'data-unpend');
+  el.hidden = !S.pendingFiles.length;
+  scrollThread(false); // the previews take room from the thread: keep its last message in view
 }
 
 // @mentions: tap a name to address the reply to just them (tap again to take it out).
@@ -435,6 +542,9 @@ function renderThread() {
     const keep = sc.scrollTop;
     body.innerHTML = html;
     body.dataset.html = html;
+    // Pictures already in memory are drawn at once, but they only take their height once
+    // decoded: keep following the bottom as they do, as showShot does for the ones it loads.
+    body.querySelectorAll('img').forEach((img) => img.complete || img.addEventListener('load', () => scrollThread(false), { once: true }));
     if (lastThread !== i.id) stickBottom = true;
     if (stickBottom) scrollThread(true);
     else sc.scrollTop = keep;
@@ -443,8 +553,7 @@ function renderThread() {
 
   if (lastThread !== i.id) {
     $('#reply').value = S.drafts.get(i.id) || '';
-    S.pendingFiles = [];
-    renderPending();
+    clearPending();
     lastThread = i.id;
   }
   renderMentionRow();
@@ -479,10 +588,14 @@ function bubble(author, ts, body, files = [], isBody = false, kind = '', dispatc
   const mine = author === HUMAN;
   const shots = files.filter(isImage);
   const others = files.filter((a) => !isImage(a));
+  // In a reply the pictures come first, then the words about them, as in any chat app.
+  // An item's own description leads with its text, which is usually longer.
+  const pics = shots.length ? `<div class="shots${isBody ? '' : ' lead'}">${shots.map(shotCard).join('')}</div>` : '';
   return `<div class="msg${mine ? ' mine' : ''}${isBody ? ' body' : ''}">${av(author, true)}<div class="bubble" ${isBody ? `style="--kc:var(--k-${kind})"` : ''}>
     <div class="who"><b>${esc(author)}</b><span>${age(ts)} ago</span>${dispatched ? '<span class="pill watch" title="Posted from a run ccchat watch started, not from a session you have open">⏰ watch run</span>' : ''}</div>
-    ${markdown(body)}
-    ${shots.length ? `<div class="shots">${shots.map(shotCard).join('')}</div>` : ''}
+    ${isBody ? '' : pics}
+    ${body ? markdown(body) : ''}
+    ${isBody ? pics : ''}
     ${others.length ? `<div class="files">${others.map(fileCard).join('')}</div>` : ''}
   </div></div>`;
 }
@@ -565,7 +678,7 @@ function loadInlineFiles() {
   });
   document.querySelectorAll('#tBody .shot:not(.loaded)').forEach((el) => {
     const a = S.st.attachments.get(el.dataset.shot);
-    if (a && a.size <= AUTO_IMAGE) showShot(el, a);
+    if (a && (a.size <= AUTO_IMAGE || S.files.has(a.id))) showShot(el, a); // or one you just sent
   });
 }
 
@@ -895,8 +1008,8 @@ async function sendReply(resolve) {
     ta.value = '';
     ta.style.height = '';
     S.drafts.delete(i.id);
-    S.pendingFiles = [];
-    renderPending();
+    clearPending();
+    stickBottom = true; // you want to see what you just sent
     await post(evs);
   } catch (err) {
     toast(err.message, true);
@@ -943,10 +1056,32 @@ function commitPill(c) {
 
 // ------------------------------------------------------------------ new item dialog
 
+function renderNewFiles() {
+  const el = $('#newFiles');
+  el.innerHTML = pendingHtml(S.newFiles, 'data-unnew');
+  el.hidden = !S.newFiles.length;
+}
+function addNewFiles(files) {
+  if (!files.length) return;
+  S.newFiles.push(...namePasted(files));
+  renderNewFiles();
+}
+function clearNewFiles() {
+  dropPreviews(S.newFiles);
+  S.newFiles = [];
+  renderNewFiles();
+}
+
 function openNew(kind = 'question') {
   const dlg = $('#newDlg');
   const f = $('#newForm');
   f.reset();
+  clearNewFiles();
+  // A screenshot pasted into the title or the details goes with the item.
+  f.onpaste = (e) => addNewFiles(pastedFiles(e));
+  $('#newAttach').onclick = () => $('#newFileInput').click();
+  $('#newFileInput').onchange = (e) => { addNewFiles([...e.target.files]); e.target.value = ''; };
+  dlg.onclose = clearNewFiles;
   let k = kind;
   const to = new Set(['agents']);
   const renderSeg = () => {
@@ -978,7 +1113,7 @@ function openNew(kind = 'question') {
     const id = newItemId(k);
     const ts = Date.now();
     try {
-      const files = await uploadFiles(id, null, [...f.files.files], ts);
+      const files = await uploadFiles(id, null, S.newFiles, ts);
       const options = k === 'decision' ? f.options.value.split('\n').map((s) => s.trim()).filter(Boolean) : [];
       const deps = [...$('#newDeps').selectedOptions].map((o) => o.value);
       await post([
@@ -1028,7 +1163,9 @@ document.addEventListener('click', async (e) => {
   const men = t.closest('[data-mention]');
   if (men) return toggleMention(men.dataset.mention);
   const unp = t.closest('[data-unpend]');
-  if (unp) { S.pendingFiles.splice(Number(unp.dataset.unpend), 1); return renderPending(); }
+  if (unp) { dropPreviews(S.pendingFiles.splice(Number(unp.dataset.unpend), 1)); return renderPending(); }
+  const unn = t.closest('[data-unnew]');
+  if (unn) { dropPreviews(S.newFiles.splice(Number(unn.dataset.unnew), 1)); return renderNewFiles(); }
   const ud = t.closest('[data-undep]');
   if (ud && i) return post([makeEvent(HUMAN, 'edge.remove', { from: i.id, to: ud.dataset.undep, type: 'depends_on' })]);
   const tt = t.closest('[data-toggle-to]');
@@ -1086,6 +1223,17 @@ document.addEventListener('change', (e) => {
   if (ed.dataset.edit === 'dep' && ed.value) post([makeEvent(HUMAN, 'edge.add', { from: i.id, to: ed.value, type: 'depends_on' })]);
 });
 
+// drop files or screenshots on a conversation, or on the New item dialog
+dropZone($('#thread'), (files) => { if (S.st.items.get(S.selected)) addPending(files); });
+dropZone($('#newForm'), addNewFiles);
+// a file dropped anywhere else would make the browser leave the app to show it
+document.addEventListener('dragover', (e) => {
+  if (!hasFiles(e) || e.defaultPrevented) return; // a drop zone took it
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'none';
+});
+document.addEventListener('drop', (e) => { if (hasFiles(e)) e.preventDefault(); });
+
 // drag & drop on the task board
 document.addEventListener('dragstart', (e) => {
   const c = e.target.closest?.('.tcard');
@@ -1093,7 +1241,7 @@ document.addEventListener('dragstart', (e) => {
 });
 document.addEventListener('dragover', (e) => {
   const col = e.target.closest?.('.col');
-  if (!col) return;
+  if (!col || hasFiles(e)) return;
   e.preventDefault();
   document.querySelectorAll('.col.drop').forEach((c) => c !== col && c.classList.remove('drop'));
   col.classList.add('drop');
