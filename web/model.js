@@ -36,6 +36,7 @@ export const LIMITS = {
   attachment: 8_000_000, // bytes; the Worker stores anything over 1.5 MB in chunks (DO values max out at 2 MB)
   options: 12,
   status: 500,
+  label: 200, // a label on an attachment: "Header at 375px, after the fix"
 };
 
 // ---------------------------------------------------------------- mentions
@@ -88,6 +89,45 @@ export const PING_TEXT = "What's the latest?";
 // the human can answer "show me first".
 export const LOOK_TAG = 'look';
 export const SHOW_ME_TEXT = 'Show me first: attach a screenshot or mockup of each option (ccchat attach ID shot.png), then ask again.';
+
+// ---------------------------------------------------------------- media
+
+// Pictures, videos and recordings in an item are numbered per kind, in the order they were
+// attached: Image 1, Image 2, Video 1, Audio 1. With six screenshots in a thread, "Image 4"
+// says which one, in a message from an agent or from you. Each can also carry a label.
+export const MEDIA_KINDS = { image: 'Image', video: 'Video', audio: 'Audio' };
+
+/** 'image', 'video', 'audio' for media the web app plays inline, else null. SVG is not one (scripts). */
+export function mediaKind(mime) {
+  if (/^image\/(png|jpe?g|gif|webp)$/.test(mime || '')) return 'image';
+  if (/^video\/(mp4|webm|ogg|quicktime|x-m4v)$/.test(mime || '')) return 'video';
+  // browsers name some of these differently: .m4a is audio/x-m4a in Chrome on Windows
+  if (/^audio\/(mpeg|mp3|mp4|x-m4a|aac|ogg|opus|wav|x-wav|wave|vnd\.wave|webm|flac|x-flac)$/.test(mime || '')) return 'audio';
+  return null;
+}
+
+/** Give each media attachment its `media` kind, number `n` and `ref` ("Image 2"). Order: attached first, first. */
+export function numberMedia(attachments) {
+  const next = {};
+  for (const a of [...attachments].sort(compareEvents)) {
+    const kind = mediaKind(a.mime);
+    if (!kind) continue;
+    next[kind] = (next[kind] || 0) + 1;
+    Object.assign(a, { media: kind, n: next[kind], ref: `${MEDIA_KINDS[kind]} ${next[kind]}` });
+  }
+  return attachments;
+}
+
+// How people write a reference: "Image 3", "image #3", "Fig. 3", "screenshot 3", "Video 1",
+// "clip 1", "Audio 2", "recording 2".
+const REF_WORDS = { image: 'image', img: 'image', fig: 'image', figure: 'image', screenshot: 'image', picture: 'image', video: 'video', clip: 'video', audio: 'audio', recording: 'audio' };
+export const MEDIA_REF_RE = /\b(image|img|fig|figure|screenshot|picture|video|clip|audio|recording)\.?\s?#?(\d{1,3})\b/gi;
+
+/** The attachment a reference like "Image 3" names in this item, or null. */
+export function mediaByRef(item, word, n) {
+  const kind = REF_WORDS[String(word).toLowerCase()];
+  return item.attachments.find((a) => a.media === kind && a.n === Number(n)) || null;
+}
 
 // ---------------------------------------------------------------- duplicates
 
@@ -212,6 +252,7 @@ export function validateEvent(e) {
     case 'attachment.add':
       if (!isStr(d.id, 32) || !isStr(d.item_id, 32) || !isStr(d.name, 255)) return 'attachment id, item_id, name required';
       if (!Number.isFinite(d.size) || d.size > LIMITS.attachment) return 'attachment too large';
+      if (d.label != null && !isStr(d.label, LIMITS.label)) return `attachment label too long (max ${LIMITS.label} chars)`;
       return null;
     case 'agent.status':
       if (!AGENT_STATES.includes(d.state)) return `state must be one of ${AGENT_STATES.join(', ')}`;
@@ -380,7 +421,7 @@ function applyEvent(s, e) {
       if (s.attachments.has(d.id)) return;
       const item = s.items.get(d.item_id);
       if (!item) return void s.orphans.push(e);
-      const a = { id: d.id, item_id: d.item_id, message_id: d.message_id || null, name: d.name, mime: d.mime || 'application/octet-stream', size: d.size, by: e.actor, ts: e.ts };
+      const a = { id: d.id, item_id: d.item_id, message_id: d.message_id || null, name: d.name, mime: d.mime || 'application/octet-stream', size: d.size, by: e.actor, ts: e.ts, label: d.label?.trim() || null };
       s.attachments.set(a.id, a);
       item.attachments.push(a);
       return;
@@ -457,6 +498,7 @@ export function buildState(events) {
 function derive(s) {
   const actors = [...s.actors].filter((a) => a !== 'all' && a !== 'agents');
   for (const item of s.items.values()) {
+    numberMedia(item.attachments);
     item.depends_on = [];
     item.dependents = [];
   }

@@ -90,12 +90,19 @@ An answer that mentions nobody goes back to whoever asked. Your phone is notifie
 mentions of `@me`, and for answers to your own mentions, but not for agents talking among
 themselves.
 
-**Screenshots.** Agents attach images with `-f shot.png`. PNG, JPEG, GIF and WebP show inline
-in the thread; tap one to see it full size. You can send them too, to show what is wrong: paste
-a screenshot into the reply box (or into New item), drop image files on the conversation, or
-use 📎. Each shows as a thumbnail until you send it with the text that describes the problem.
-The agent's news says an image is attached, and `ccchat show ID` saves it and prints a path the
-agent opens to see the picture.
+**Screenshots, recordings and audio.** Agents attach them with `-f shot.png`. Pictures,
+videos (MP4, WebM, MOV) and audio show inline in the thread; tap a picture to see it full size.
+Each gets a name in its item (Image 1, Image 2, Video 1, Audio 1) and an optional label shown
+under it, so with six screenshots in a thread an agent can say "Image 4" and you know which one.
+Any "Image 4" in a message is a link: tap it to scroll to that picture. Agents label files with
+`-f shot.png --label "Header at 375px"` and write `[[shot.png]]` in their message to have
+ccchat put in the name.
+
+You can send them too, to show what is wrong: paste a screenshot into the reply box (or into
+New item), drop files on the conversation, or use 📎. Each waits as a preview showing the name
+it will get, with a box for a label, until you send it with the text that describes the
+problem. Tap a name under a picture to put it in your reply. The agent's news says what is
+attached, and `ccchat show ID` saves each file and prints a path the agent opens.
 
 **Look decisions.** A choice about how something looks comes with a picture of each option
 (`--look -f a.png -f b.png`; ccchat refuses it without pictures) and a 🖼 *look* tag. On any

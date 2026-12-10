@@ -171,22 +171,35 @@ ccchat reply Q-AB12C -m "Yes, since v2: see api/list.ts" --as codex     # goes b
 ccchat reply T-AB12C --to me -m "Need your call on the schema" --as codex
 ```
 
-### Screenshots and files
+### Screenshots, recordings and files
 
-Attach screenshots with `-f` (on `reply`, on any new item, or later with `ccchat attach ID
-file`). PNG, JPEG, GIF and WebP show **inline** in the thread on the human's phone, and tap
-to enlarge (not SVG). Up to 8 MB each. This is the easiest way to show a UI change:
+Attach screenshots, screen recordings and audio with `-f` (on `reply`, on any new item, or later
+with `ccchat attach ID file`). Pictures (PNG, JPEG, GIF, WebP), videos (MP4, WebM, MOV) and
+audio (MP3, WAV, M4A, OGG) play **inline** in the thread on the human's phone (not SVG). Up to
+8 MB each. This is the easiest way to show a UI change.
+
+Each one gets a name in its item, counted per kind: Image 1, Image 2, Video 1, Audio 1. Give
+each a `--label` that says what it shows (right after its `-f`), and in your text call it by
+its name. Never write "the second screenshot": the human can't tell which one that is. In the
+message that carries the files, write `[[file name]]` and ccchat puts in the name that file
+gets:
 
 ```bash
-ccchat reply T-AB12C -m "Header after the fix (mobile, 375px)" -f /tmp/header.png --as claude
+ccchat reply T-AB12C -m "[[before.png]] is the header today; [[after.png]] is with the fix." \
+  -f /tmp/before.png --label "Header before, 375px" \
+  -f /tmp/after.png --label "Header after the fix, 375px" --as claude
 ```
 
+The output says what each file is now called (`files: Image 3 A-1B2C3D4E before.png "Header
+before, 375px"`). In later messages write "Image 3"; `[[A-1B2C3D4E]]` works too. On the phone
+each name is a link that scrolls to the file, and the label shows under it.
+
 The human sends screenshots too, often to show what is wrong, with the description in the same
-message. Your news then says an image is attached. Run `ccchat show ID`: it saves each picture
-on this machine and prints `image: <path>` under the message it came with. **Open that path
-with your file or image reading tool and look at it before you answer**: the screenshot is
-usually the clearest part of the report. `ccchat file ATTACHMENT_ID` also prints the saved path
-for a picture.
+message, and refers to them the same way ("Image 2"). Your news says which ones are attached.
+Run `ccchat show ID`: it saves each picture, video and recording on this machine and prints
+`Image 2 "label": <path>` under the message it came with. **Open each image path with your file
+or image reading tool and look at it before you answer**: the screenshot is usually the clearest
+part of the report. `ccchat file ATTACHMENT_ID` also prints the saved path.
 
 Rules:
 - Commit as you go. When you finish a task assigned to you, **resolve it** with a one-line
@@ -247,7 +260,7 @@ ccchat ping codex ["message"] [--here]           a check-in: "what's the latest?
 ccchat plan apply plan.json [--dry-run] | plan show [ID] | plan list | plan template
 ccchat assign ID codex [-m "note"]               ccchat task "..." --plan ID
 ccchat link|unlink ID --depends-on OTHER
-ccchat attach ID file...
+ccchat attach ID file [--label "what it shows"]...
 ccchat file ATTACHMENT_ID [-o path]
 ```
 

@@ -161,17 +161,56 @@ test('a screenshot sent from the web UI reaches the agent as a picture it can op
   const inboxJson = await json(homeA, ['inbox', '--as', 'claude', '--peek']);
   const news = (await cc(homeA, ['inbox', '--as', 'claude'])).out;
   assert.match(news, /This yellow dashed line/);
-  assert.match(news, new RegExp(`An image is attached\\. Look at it before you answer: ccchat show ${q}`));
+  assert.match(news, new RegExp(`Image 1 is attached\\. Look at it before you answer: ccchat show ${q}`));
   assert.doesNotMatch(news, /me attached/);
   assert.ok(!inboxJson.new_activity.flatMap((a) => a.events).some((e) => e.type === 'attachment.add'));
 
   // show saves it on this machine and prints the path, under the message it came with
   const shown = (await cc(homeA, ['show', q])).out;
-  const file = shown.match(/image: (.+)$/m)?.[1];
+  const file = shown.match(/Image 1: (.+)$/m)?.[1];
   assert.ok(file, shown);
   assert.deepEqual(fs.readFileSync(file), png);
-  assert.ok(shown.indexOf('This yellow dashed line') < shown.indexOf('image: '));
+  assert.ok(shown.indexOf('This yellow dashed line') < shown.indexOf('Image 1: '));
   assert.equal((await json(homeA, ['show', q])).images[aid], file);
   // and `ccchat file` gives the path for a picture instead of printing its bytes
   assert.equal((await cc(homeA, ['file', aid])).out.trim(), file);
+});
+
+test('agents label what they send and say which file they mean', async () => {
+  const dir = path.join(tmp, 'media');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const f of ['before.png', 'after.png', 'click.mp3', 'flicker.mp4', 'notes.md']) fs.writeFileSync(path.join(dir, f), f);
+  const f = (name) => path.join(dir, name);
+  const q = (await json(homeA, ['question', 'Which border looks right?', '--as', 'claude', '-m', '[[before.png]] is today, [[after.png]] has the fix.',
+    '-f', f('before.png'), '--label', 'Before: dashed line', '-f', f('after.png'), '--caption', 'After the fix'])).item;
+  assert.equal(q.body, 'Image 1 is today, Image 2 has the fix.');
+  assert.deepEqual(q.attachments.map((a) => [a.name, a.label]), [['before.png', 'Before: dashed line'], ['after.png', 'After the fix']]);
+
+  // a reply numbers on from what the item has; [[A-…]] names any file already there
+  const before = q.attachments[0].id;
+  const r = await json(homeA, ['reply', q.id, '-m', 'The flicker is in [[flicker.mp4]], with sound in [[click.mp3]]. Compare [[' + before + ']].',
+    '-f', f('click.mp3'), '-f', f('flicker.mp4'), '--label', 'Flicker on load', '-f', f('notes.md'), '--as', 'claude']);
+  assert.deepEqual(r.files.map((x) => [x.ref, x.label]), [['Audio 1', null], ['Video 1', 'Flicker on load'], [null, null]]);
+  const shown = await json(homeA, ['show', q.id]);
+  assert.equal(shown.messages.at(-1).body, 'The flicker is in Video 1, with sound in Audio 1. Compare Image 1.');
+  assert.ok(fs.existsSync(Object.values(shown.media).find((m) => m.ref === 'Video 1').path));
+
+  // `attach` takes a label after each path
+  const at = await json(homeA, ['attach', q.id, f('before.png'), '--label', 'Before, closer', f('after.png'), '--as', 'claude']);
+  assert.deepEqual(at.attachments.map((x) => [x.ref, x.label]), [['Image 3', 'Before, closer'], ['Image 4', null]]);
+
+  // the human's news names them and their labels
+  const news = (await cc(homeA, ['inbox', '--as', 'me'])).out;
+  assert.match(news, /Video 1 A-\w+ flicker\.mp4 "Flicker on load"/);
+  assert.match(news, /Refer to them by name/);
+
+  // mistakes are refused before anything is posted
+  const typo = await cc(homeA, ['reply', q.id, '-m', 'see [[nope.png]]', '-f', f('after.png'), '--as', 'claude'], { ok: false });
+  assert.match(typo.err, /\[\[nope\.png\]\] names no file attached with this message/);
+  const stray = await cc(homeA, ['reply', q.id, '-m', 'hi', '--label', 'what?', '--as', 'claude'], { ok: false });
+  assert.match(stray.err, /--label goes right after the file it names/);
+  assert.equal((await json(homeA, ['show', q.id])).item.attachments.length, 7);
+  // [[...]] that isn't a file name is left alone
+  await cc(homeA, ['reply', q.id, '-m', 'see [[Main Page]]', '--as', 'claude']);
+  assert.equal((await json(homeA, ['show', q.id])).messages.at(-1).body, 'see [[Main Page]]');
 });

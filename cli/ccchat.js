@@ -10,7 +10,7 @@ import {
   newItemId, newMessageId, newAttachmentId, normalizeId, makeEvent,
   filterItems, byImpact, age, statusLabel, parseMentions, agentNames, agentStatus, AGENT_STATE_LABELS,
   ownersOf, plansOf, planStatus, planTags, pingEvents, pingInfo, pingProject, pingHint,
-  similarItems, ASK_KINDS, LOOK_TAG,
+  similarItems, ASK_KINDS, LOOK_TAG, mediaKind, numberMedia,
 } from '../web/model.js';
 import { planEvents, PlanError, PLAN_TEMPLATE } from './plan.js';
 import { Store, homeDir } from './store.js';
@@ -26,7 +26,7 @@ const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf
 
 // ------------------------------------------------------------------ args
 
-const ALIAS = { m: 'body', f: 'file', o: 'out', t: 'to', p: 'priority', h: 'help', j: 'json', a: 'as' };
+const ALIAS = { m: 'body', f: 'file', o: 'out', t: 'to', p: 'priority', h: 'help', j: 'json', a: 'as', caption: 'label' };
 const MULTI = new Set(['file', 'option', 'depends-on', 'after', 'blocks', 'tag', 'to']);
 const BOOL = new Set([
   'json', 'blocking', 'peek', 'all', 'all-projects', 'watch', 'global', 'no-sync', 'help', 'files',
@@ -37,6 +37,10 @@ const BOOL = new Set([
 export function parseArgs(argv) {
   const pos = [];
   const flags = {};
+  // --label names the file given just before it: -f a.png --label "Before" -f b.png --label "After"
+  // (for `attach ID a.png --label "..."`, the path just before it). Kept by position in
+  // flags.fileLabels (for -f) and flags.posLabels (for paths given as arguments).
+  let lastFile = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') {
@@ -47,6 +51,7 @@ export function parseArgs(argv) {
     const short = /^-[a-zA-Z]$/.test(a);
     if (!long && !short) {
       pos.push(a);
+      lastFile = ['posLabels', pos.length - 1];
       continue;
     }
     let [k, v] = long ? a.slice(2).split(/=(.*)/s) : [a.slice(1)];
@@ -59,8 +64,15 @@ export function parseArgs(argv) {
       v = argv[++i];
       if (v === undefined) throw new UsageError(`--${k} needs a value`);
     }
+    if (k === 'label') {
+      if (!lastFile) throw new UsageError('--label goes right after the file it names: -f shot.png --label "Header at 375px"');
+      const [where, n] = lastFile;
+      (flags[where] ||= [])[n] = v;
+      continue;
+    }
     if (MULTI.has(k)) (flags[k] ||= []).push(v);
     else flags[k] = v;
+    if (k === 'file') lastFile = ['fileLabels', flags.file.length - 1];
   }
   return { pos, flags };
 }
@@ -159,7 +171,7 @@ function print(ctx, json, text) {
 
 function itemJson(item) {
   const { messages, attachments, ...rest } = item;
-  return { ...rest, message_count: messages.length, attachments: attachments.map(({ id, name, mime, size }) => ({ id, name, mime, size })) };
+  return { ...rest, message_count: messages.length, attachments: attachments.map(fileJson) };
 }
 
 function fmtSize(n) {
@@ -209,6 +221,9 @@ const MIME = {
   '.sql': 'text/x-sql', '.sh': 'text/x-sh', '.go': 'text/x-go', '.rs': 'text/x-rust', '.java': 'text/x-java',
   '.cs': 'text/x-csharp', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
   '.webp': 'image/webp', '.svg': 'image/svg+xml', '.pdf': 'application/pdf',
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.ogv': 'video/ogg',
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.wav': 'audio/wav', '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg', '.opus': 'audio/ogg', '.flac': 'audio/flac',
 };
 export const mimeFor = (name) => MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
 
@@ -219,20 +234,80 @@ function readBody(flags) {
 }
 
 /** Read --file arguments into attachment rows + events. */
+/**
+ * The files a command attaches, each with its --label: [{ path, label }]. `extra` are paths
+ * given as arguments (`attach ID a.png b.png`), starting at argument `from`.
+ */
+function fileArgs(ctx, extra = [], from = 0) {
+  const f = ctx.flags;
+  const posLabels = f.posLabels || [];
+  const files = [
+    ...extra.map((p, i) => ({ path: p, label: posLabels[from + i] })),
+    ...(f.file || []).map((p, i) => ({ path: p, label: f.fileLabels?.[i] })),
+  ];
+  // a label after something that isn't a file here would be lost: say so instead
+  if (posLabels.some((l, i) => l != null && (i < from || i >= from + extra.length))) {
+    throw new UsageError('--label goes right after the file it names: -f shot.png --label "Header at 375px"');
+  }
+  for (const x of files) {
+    if (x.label != null && x.label.trim().length > LIMITS.label) throw new UsageError(`--label "${x.label.slice(0, 40)}…" is too long (max ${LIMITS.label} chars)`);
+  }
+  return files;
+}
+
 function attachFiles(ctx, itemId, messageId, files, tsBase) {
   const events = [];
   let i = 0;
-  for (const f of files || []) {
+  for (const x of files || []) {
+    const f = typeof x === 'string' ? x : x.path;
+    const label = typeof x === 'string' ? '' : (x.label || '').trim();
     const content = fs.readFileSync(f);
     if (content.length > LIMITS.attachment) throw new UsageError(`${f} is ${fmtSize(content.length)}; the limit is ${fmtSize(LIMITS.attachment)}`);
     const id = newAttachmentId();
     const name = path.basename(f);
     const mime = mimeFor(name);
     ctx.store.putAttachment({ id, item_id: itemId, name, mime, size: content.length, content });
-    events.push(makeEvent(ctx.actor, 'attachment.add', { id, item_id: itemId, message_id: messageId, name, mime, size: content.length }, tsBase + ++i));
+    events.push(makeEvent(ctx.actor, 'attachment.add', { id, item_id: itemId, message_id: messageId, name, mime, size: content.length, ...(label ? { label } : {}) }, tsBase + ++i));
+    givenPath.set(events.at(-1), f);
   }
   return events;
 }
+// How the command named each attached file, for [[...]] references in its message. Kept off the
+// event itself: a path on this machine has no place in the shared log.
+const givenPath = new WeakMap();
+
+/**
+ * In a message that carries files, "[[before.png]]" becomes the name that file gets in the item
+ * ("Image 4"), so the text can point at the right one before the numbers exist. "[[A-1B2C3D4E]]"
+ * works for any file already in the item. Returns the body and the new files' names.
+ */
+function citeFiles(body, item, attEvents) {
+  const fresh = attEvents.map((e) => ({ ...e.data, ts: e.ts, given: givenPath.get(e) || e.data.name }));
+  const all = numberMedia([...(item?.attachments || []).map((a) => ({ ...a })), ...fresh]);
+  const named = (a) => a.ref || a.name;
+  const text = (body || '').replace(/\[\[([^\]\n]{1,300})\]\]/g, (m, inner) => {
+    const key = inner.trim();
+    if (/^A-[0-9A-Z]{4,}$/i.test(key)) {
+      const a = all.find((x) => x.id === key.toUpperCase());
+      if (!a) throw new UsageError(`${m}: no file ${key.toUpperCase()} in ${item?.id || 'this item'}`);
+      return named(a);
+    }
+    const hits = fresh.filter((x) => x.given === key || path.resolve(x.given) === path.resolve(key));
+    const byName = hits.length ? hits : fresh.filter((x) => x.name === path.basename(key));
+    if (byName.length === 1) return named(all.find((x) => x.id === byName[0].id));
+    if (byName.length > 1) throw new UsageError(`${m}: two files here are called ${path.basename(key)}; write the path as you gave it to -f`);
+    // Not a file of this message: leave other [[...]] text alone, unless it looks like a file name.
+    if (/\.\w{1,5}$/.test(key)) throw new UsageError(`${m} names no file attached with this message (${fresh.map((x) => x.given).join(', ') || 'none'})`);
+    return m;
+  });
+  return { body: text, files: all.filter((a) => fresh.some((x) => x.id === a.id)) };
+}
+
+/** How a file is named for agents: Image 4 A-1B2C3D4E before.png "Before the fix". */
+const fileTitle = (a) => `${a.ref ? a.ref + ' ' : ''}${a.id} ${a.name}${a.label ? ` "${a.label}"` : ''}`;
+const fileJson = (a) => ({ id: a.id, name: a.name, mime: a.mime, size: a.size, ref: a.ref || null, label: a.label || null });
+/** After posting: what the files are called now, so the agent can refer to them later. */
+const filesLine = (files) => files.length ? dim('files: ') + files.map(fileTitle).join(dim(', ')) : '';
 
 async function maybeSync(ctx, { quiet = true } = {}) {
   if (ctx.flags['no-sync'] || !ctx.cfg.remote || !ctx.cfg.autoSync) return null;
@@ -369,12 +444,14 @@ async function createItem(ctx, kind, titleParts) {
   }
   const id = newItemId(kind);
   const ts = Date.now();
+  const att = attachFiles(ctx, id, null, fileArgs(ctx), ts);
+  const cited = citeFiles(readBody(flags), null, att);
   const events = [
     makeEvent(actor, 'item.create', {
-      id, kind, title, body: readBody(flags), project: plan ? plan.project : ctx.project, branch: ctx.repo.branch, worktree: ctx.repo.worktree, to, priority,
+      id, kind, title, body: cited.body, project: plan ? plan.project : ctx.project, branch: ctx.repo.branch, worktree: ctx.repo.worktree, to, priority,
       blocking: !!flags.blocking, options: flags.option || [], tags, depends_on: deps,
     }, ts),
-    ...attachFiles(ctx, id, null, flags.file, ts),
+    ...att,
     ...blocks.map((b, i) => makeEvent(actor, 'edge.add', { from: b, to: id, type: 'depends_on' }, ts + 100 + i)),
   ];
   // In a plan, the goal waits for the new item, unless another plan item already does.
@@ -387,6 +464,7 @@ async function createItem(ctx, kind, titleParts) {
   const synced = ctx.cfg.remote ? (ctx.store.unpushedEvents(1).length ? ' (queued; will sync later)' : ' (synced)') : '';
   print(ctx, { ok: true, item: itemJson(item) }, [
     `${green('created')} ${bold(id)} ${KINDS[kind].label.toLowerCase()} → ${to.join(', ') || (plan ? 'you, to hand out' : '—')}${plan ? ` in plan ${plan.id}` : ''}${synced}`,
+    filesLine(item.attachments),
     item.waiting_on.length ? dim(`waiting on: ${item.waiting_on.join(', ')}`) : '',
     actor !== HUMAN && to.includes(HUMAN) ? dim(`To block until answered: ccchat wait ${id} --as ${actor}`) : '',
   ].filter(Boolean).join('\n'));
@@ -411,15 +489,17 @@ commands.reply = async (ctx, id, ...rest) => {
   }
   const mid = newMessageId();
   const ts = Date.now();
-  const att = attachFiles(ctx, item.id, mid, ctx.flags.file, ts);
+  const att = attachFiles(ctx, item.id, mid, fileArgs(ctx), ts);
+  body = citeFiles(body, item, att).body;
   const events = [makeEvent(actor, 'message.add', { id: mid, item_id: item.id, body, attachments: att.map((e) => e.data.id) }, ts), ...att];
   if (ctx.flags.resolve) events.push(makeEvent(actor, 'item.update', { id: item.id, set: { status: 'resolved', resolution: body } }, ts + 50));
   else if (ctx.flags.status) events.push(makeEvent(actor, 'item.update', { id: item.id, set: { status: ctx.flags.status } }, ts + 50));
   const st = await commit(ctx, events);
   const it = st.items.get(item.id);
   const mentions = st.messages.get(mid)?.mentions || [];
-  print(ctx, { ok: true, message_id: mid, mentions, item: itemJson(it) },
-    `${green('replied')} on ${bold(it.id)}${ctx.flags.resolve ? ' and resolved it' : ''}${mentions.length ? ` (only for ${mentions.join(', ')})` : ''}. ${it.waiting_on.length ? dim('waiting on: ' + it.waiting_on.join(', ')) : ''}`);
+  const sent = att.map((e) => st.attachments.get(e.data.id)).filter(Boolean);
+  print(ctx, { ok: true, message_id: mid, mentions, item: itemJson(it), files: sent.map(fileJson) },
+    `${green('replied')} on ${bold(it.id)}${ctx.flags.resolve ? ' and resolved it' : ''}${mentions.length ? ` (only for ${mentions.join(', ')})` : ''}. ${it.waiting_on.length ? dim('waiting on: ' + it.waiting_on.join(', ')) : ''}${sent.length ? '\n' + filesLine(sent) : ''}`);
 };
 commands.comment = commands.reply;
 commands.say = commands.reply;
@@ -570,14 +650,17 @@ commands.attach = async (ctx, id, ...files) => {
   const actor = requireActor(ctx);
   await maybeSync(ctx);
   const item = getItem(ctx.store.state(), id || '');
-  const all = [...files, ...(ctx.flags.file || [])];
-  if (!all.length) throw new UsageError('usage: ccchat attach <id> <file>...');
+  // files given as arguments start after the command and the item id
+  const all = fileArgs(ctx, files, 2);
+  if (!all.length) throw new UsageError('usage: ccchat attach <id> <file> [--label "what it shows"]...');
   const mid = newMessageId();
   const ts = Date.now();
   const att = attachFiles(ctx, item.id, mid, all, ts);
-  const body = readBody(ctx.flags) || `Attached ${att.map((e) => e.data.name).join(', ')}`;
-  await commit(ctx, [makeEvent(actor, 'message.add', { id: mid, item_id: item.id, body, attachments: att.map((e) => e.data.id) }, ts), ...att]);
-  print(ctx, { ok: true, attachments: att.map((e) => e.data) }, att.map((e) => `attached ${bold(e.data.id)} ${e.data.name}`).join('\n'));
+  const cited = citeFiles(readBody(ctx.flags), item, att);
+  const body = cited.body || `Attached ${cited.files.map((a) => a.ref ? `${a.ref} (${a.label || a.name})` : a.name).join(', ')}`;
+  const st = await commit(ctx, [makeEvent(actor, 'message.add', { id: mid, item_id: item.id, body, attachments: att.map((e) => e.data.id) }, ts), ...att]);
+  const sent = att.map((e) => st.attachments.get(e.data.id)).filter(Boolean);
+  print(ctx, { ok: true, attachments: sent.map(fileJson) }, sent.map((a) => `attached ${fileTitle(a)}`).join('\n'));
 };
 
 commands.file = async (ctx, id) => {
@@ -589,9 +672,9 @@ commands.file = async (ctx, id) => {
     meta = ctx.store.state().attachments.get(aid);
     if (!meta) throw new UsageError(`no attachment ${aid}`);
   }
-  // A picture printed to a terminal is noise: save it and give the path to open instead.
-  if (!ctx.flags.out && meta && isImageMeta(meta)) {
-    const file = await savedImage(ctx, meta, { strict: true });
+  // A picture, video or recording printed to a terminal is noise: save it and give the path instead.
+  if (!ctx.flags.out && meta && isMediaMeta(meta)) {
+    const file = await savedMedia(ctx, meta, { strict: true });
     return print(ctx, { ok: true, path: file }, file);
   }
   const content = await attachmentContent(ctx, meta || { id: aid }, { strict: true });
@@ -601,7 +684,8 @@ commands.file = async (ctx, id) => {
   } else process.stdout.write(content);
 };
 
-const isImageMeta = (a) => /^image\/(png|jpe?g|gif|webp)$/.test(a?.mime || '');
+const isImageMeta = (a) => mediaKind(a?.mime) === 'image';
+const isMediaMeta = (a) => !!mediaKind(a?.mime);
 
 /**
  * An attachment's bytes: from this machine, else fetched from the remote and kept.
@@ -625,10 +709,10 @@ async function attachmentContent(ctx, a, { strict = false } = {}) {
 }
 
 /**
- * Save an image attachment under ~/.ccchat/files and return its path, so an agent can open
- * the picture with its own image tool. Null when the picture isn't available (offline).
+ * Save an image, video or recording under ~/.ccchat/files and return its path, so an agent can
+ * open it with its own tools. Null when the file isn't available (offline).
  */
-async function savedImage(ctx, a, opts) {
+async function savedMedia(ctx, a, opts) {
   const file = path.join(ctx.store.dir, 'files', `${a.id}-${a.name.replace(/[^\w.-]+/g, '_').slice(-100)}`);
   if (fs.existsSync(file) && fs.statSync(file).size === a.size) return file;
   const content = await attachmentContent(ctx, a, opts);
@@ -644,21 +728,23 @@ async function loadAttachmentText(ctx, a) {
   return content ? content.toString('utf8') : null;
 }
 
-/** After a message in the news: the files it came with, by id and name. */
+/** After a message in the news: the files it came with, by name ("Image 3") and label. */
 function filesNote(ids, state) {
   const files = ids.map((id) => state.attachments.get(id) || { id, name: '' });
-  return dim(`  [files: ${files.map((a) => `${a.id}${a.name ? ' ' + a.name : ''}`).join(', ')}]`);
+  return dim(`  [files: ${files.map(fileTitle).join(', ')}]`);
 }
-/** Pictures among one item's news, sent with a message or attached on their own. */
-const imagesIn = (events, state) => events.reduce((n, e) =>
-  n + (e.type === 'message.add' ? (e.data.attachments || []).filter((id) => isImageMeta(state.attachments.get(id))).length
-    : e.type === 'attachment.add' && isImageMeta(e.data) ? 1 : 0), 0);
+/** Pictures, videos and recordings among one item's news, sent with a message or on their own. */
+const mediaIn = (events, state) => events.flatMap((e) =>
+  e.type === 'message.add' ? (e.data.attachments || []).map((id) => state.attachments.get(id))
+    : e.type === 'attachment.add' ? [state.attachments.get(e.data.id)] : []).filter(isMediaMeta);
 /** Said once under an item's news: a screenshot is often the clearest part of a report. */
 function imageNudge(events, state, itemId) {
-  const n = imagesIn(events, state);
-  if (!n) return [];
-  const it = n === 1 ? 'it' : 'them';
-  return [yellow(`  ${n === 1 ? 'An image is' : n + ' images are'} attached. Look at ${it} before you answer: ccchat show ${itemId} saves ${it} and prints the path${n === 1 ? '' : 's'}.`)];
+  const media = mediaIn(events, state);
+  if (!media.length) return [];
+  const refs = media.map((a) => a.ref);
+  const names = refs.length === 1 ? refs[0] : `${refs.slice(0, -1).join(', ')} and ${refs.at(-1)}`;
+  const it = media.length === 1 ? 'it' : 'them';
+  return [yellow(`  ${names} ${media.length === 1 ? 'is' : 'are'} attached. Look at ${it} before you answer: ccchat show ${itemId} saves ${it} and prints the path${media.length === 1 ? '' : 's'}. Refer to ${it} by name (${refs[0]}).`)];
 }
 
 commands.show = async (ctx, id) => {
@@ -666,17 +752,19 @@ commands.show = async (ctx, id) => {
   await maybeSync(ctx);
   const state = ctx.store.state();
   const item = getItem(state, id);
-  // Pictures are saved on this machine so an agent can open them: a screenshot of what is wrong
-  // says more than the text around it.
-  const images = {};
-  for (const a of item.attachments.filter(isImageMeta)) images[a.id] = await savedImage(ctx, a);
+  // Pictures, videos and recordings are saved on this machine so an agent can open them: a
+  // screenshot of what is wrong says more than the text around it.
+  const saved = {};
+  for (const a of item.attachments.filter(isMediaMeta)) saved[a.id] = await savedMedia(ctx, a);
   if (ctx.flags.json) {
     const files = {};
     if (ctx.flags.files) for (const a of item.attachments) files[a.id] = await loadAttachmentText(ctx, a);
-    return print(ctx, { item: itemJson(item), messages: item.messages, files, images });
+    const media = Object.fromEntries(item.attachments.filter(isMediaMeta).map((a) => [a.id, { ...fileJson(a), path: saved[a.id] }]));
+    const images = Object.fromEntries(item.attachments.filter(isImageMeta).map((a) => [a.id, saved[a.id]]));
+    return print(ctx, { item: itemJson(item), messages: item.messages, files, media, images });
   }
-  const imageLines = (ids) => ids.filter((aid) => aid in images).map((aid) =>
-    images[aid] ? `  image: ${images[aid]}` : dim(`  image ${aid} isn't on this machine yet (offline?): ccchat file ${aid}`));
+  const mediaLines = (ids) => ids.map((aid) => state.attachments.get(aid)).filter((a) => a && a.id in saved).map((a) =>
+    saved[a.id] ? `  ${bold(a.ref)}${a.label ? ` "${a.label}"` : ''}: ${saved[a.id]}` : dim(`  ${a.ref} isn't on this machine yet (offline?): ccchat file ${a.id}`));
   const out = [];
   const k = KINDS[item.kind];
   out.push(`${bold(item.id)} · ${k.label} · ${statusColor(item)} · ${item.priority}${item.blocking ? ' · ' + red('blocking') : ''} · ${cyan(item.project)}${item.branch ? dim(' @ ' + item.branch) : ''}`);
@@ -688,13 +776,13 @@ commands.show = async (ctx, id) => {
   if (item.depends_on.length) out.push(`depends on: ${item.depends_on.map(ref).join(', ')}`);
   if (item.dependents.length) out.push(`blocks:     ${item.dependents.map(ref).join(', ')}`);
   if (item.options.length) out.push('options:\n' + item.options.map((o, i) => `   ${i + 1}) ${o}${item.chosen_option === o ? green('  ✓ chosen') : ''}`).join('\n'));
-  if (item.attachments.length) out.push('files:\n' + item.attachments.map((a) => `   ${a.id}  ${a.name}  ${dim(fmtSize(a.size) + ' by ' + a.by)}`).join('\n'));
+  if (item.attachments.length) out.push('files:\n' + item.attachments.map((a) => `   ${a.ref ? bold(a.ref.padEnd(9)) : ' '.repeat(9)} ${a.id}  ${a.name}  ${dim(fmtSize(a.size) + ' by ' + a.by)}${a.label ? `  "${a.label}"` : ''}`).join('\n'));
   if (item.tags.includes(LOOK_TAG)) out.push(`look:       ${dim('a choice about how something looks: open the pictures (ccchat file ID -o name.png)')}`);
   if (item.progress && !item.closed) out.push(`progress:   ${item.progress.text} ${dim('(' + item.progress.by + ', ' + age(item.progress.ts) + ' ago)')}`);
   if (item.commit) out.push(`commit:     ${bold(item.commit.sha.slice(0, 9))}${item.commit.branch ? ' on ' + item.commit.branch : ''}${item.commit.subject ? dim(' · ' + item.commit.subject) : ''}${item.status === 'resolved' ? green('  ready to merge') : ''}`);
   if (item.body) out.push('\n' + indent(item.body, '  '));
   // the item's own pictures (the ones no message carries) go under its body
-  const bodyImages = imageLines(item.attachments.filter((a) => !a.message_id || !state.messages.has(a.message_id)).map((a) => a.id));
+  const bodyImages = mediaLines(item.attachments.filter((a) => !a.message_id || !state.messages.has(a.message_id)).map((a) => a.id));
   if (bodyImages.length) out.push((item.body ? '' : '\n') + bodyImages.join('\n'));
   if (ctx.flags.files) {
     for (const a of item.attachments) {
@@ -717,15 +805,16 @@ commands.show = async (ctx, id) => {
         out.push(dim(`· ${m.body} (${age(m.ts)} ago)`));
         continue;
       }
-      const files = m.attachments.length ? dim(`  [files: ${m.attachments.join(', ')}]`) : '';
-      const shots = imageLines(m.attachments);
+      const files = m.attachments.length ? dim(`  [files: ${m.attachments.map((aid) => { const a = state.attachments.get(aid); return a?.ref ? `${a.ref} ${aid}` : aid; }).join(', ')}]`) : '';
+      const shots = mediaLines(m.attachments);
       out.push(`${bold(m.author)} ${dim(age(m.ts) + ' ago')}${m.dispatched ? dim(' · in a run ccchat watch started') : ''}${files}${m.body ? '\n' + indent(m.body, '  ') : ''}${shots.length ? '\n' + shots.join('\n') : ''}`);
     }
   }
-  if (Object.values(images).some(Boolean)) out.push(yellow(`\nOpen each image path above to see the picture${Object.keys(images).length === 1 ? '' : 's'}.`));
+  const pics = item.attachments.filter((a) => isImageMeta(a) && saved[a.id]);
+  if (pics.length) out.push(yellow(`\nOpen each image path above to see the picture${pics.length === 1 ? '' : 's'}. Refer to them by name (${pics[0].ref}), not as "the first one".`));
   if (item.closed) out.push('\n' + green(`✓ ${statusLabel(item)} by ${item.resolved_by} ${age(item.resolved_at)} ago`) + (item.resolution ? `: ${item.resolution}` : ''));
   else out.push('\n' + (item.waiting_on.length ? `waiting on: ${bold(item.waiting_on.join(', '))}` : dim('not waiting on anyone')) + (item.is_blocked ? red(`  · blocked by ${item.blocked_by.join(', ')}`) : ''));
-  if (!ctx.flags.files && item.attachments.some((a) => !isImageMeta(a))) out.push(dim(`read files inline with: ccchat show ${item.id} --files`));
+  if (!ctx.flags.files && item.attachments.some((a) => !isMediaMeta(a))) out.push(dim(`read files inline with: ccchat show ${item.id} --files`));
   out.push(dim('next: ' + nextSteps(item, ctx.actor).join('  |  ')));
   print(ctx, null, out.join('\n'));
 };
@@ -764,7 +853,7 @@ function describeEvent(e, state) {
     }
     case 'edge.add': return `${bold(e.actor)} linked ${d.from} → depends on ${d.to}`;
     case 'edge.remove': return `${bold(e.actor)} unlinked ${d.from} from ${d.to}`;
-    case 'attachment.add': return `${bold(e.actor)} attached ${d.id} ${d.name} (${fmtSize(d.size)})`;
+    case 'attachment.add': return `${bold(e.actor)} attached ${fileTitle(state.attachments.get(d.id) || d)} (${fmtSize(d.size)})`;
   }
   return e.type;
 }
@@ -1842,7 +1931,8 @@ CREATE     ccchat question "title" [-m body] [--to me] [-f file.md]... [--depend
 
 READ       ccchat inbox [--peek] [--all-projects]       what's new + what's waiting on you
            ccchat list [--status open|closed|all] [--kind k] [--waiting-on who] [--mine] [--all-projects]
-           ccchat show ID [--files]                     full thread (--files prints text attachments)
+           ccchat show ID [--files]                     full thread (--files prints text attachments;
+                                                        pictures, videos and audio are saved: open the paths)
            ccchat file ATTACHMENT_ID [-o path]          print or save an attachment
 
 RESPOND    ccchat reply ID -m "text" [-f file] [--resolve]
@@ -1852,7 +1942,10 @@ RESPOND    ccchat reply ID -m "text" [-f file] [--resolve]
            ccchat start ID | cancel ID | reopen ID
            ccchat set ID [--to a,b] [--priority p] [--status s] [--title t]
            ccchat link ID --depends-on OTHER | --blocks OTHER       (ccchat unlink ... to remove)
-           ccchat attach ID file...
+           ccchat attach ID file [--label "what it shows"]...
+           files: -f shot.png --label "Header at 375px" labels the file before it. Pictures, videos
+             and audio are named per item (Image 3, Video 1): write [[shot.png]] in -m to put in
+             the name, and refer to them by name later
 
 WAIT       ccchat wait ID [--timeout 300]    returns when someone replies or it is resolved (exit 2 on timeout).
            ccchat wait --inbox [--timeout 300]

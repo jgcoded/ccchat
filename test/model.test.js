@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildState, makeEvent, validateEvent, normalizeId, expandTo, parseMentions, messageIsFor } from '../web/model.js';
+import { buildState, makeEvent, validateEvent, normalizeId, expandTo, parseMentions, messageIsFor, mediaKind, mediaByRef, MEDIA_REF_RE } from '../web/model.js';
 
 const create = (actor, data, ts) => makeEvent(actor, 'item.create', { title: 't', kind: 'question', to: ['me'], ...data }, ts);
 
@@ -137,4 +137,34 @@ test('system lines ("woke codex") never move the ball or count as news', () => {
   assert.deepEqual(st.messages.get('M-2').mentions, []);
   assert.equal(messageIsFor(st.messages.get('M-2'), 'me', st.actors), false);
   assert.match(validateEvent(makeEvent('codex', 'message.add', { id: 'M-3', item_id: 'Q-EEEEE', body: 'x', system: 'yes' })), /system/);
+});
+
+test('media are numbered per kind in the order attached, the same on every machine', () => {
+  const att = (id, mime, ts, label) => makeEvent('claude', 'attachment.add', { id, item_id: 'Q-AAAAA', name: `${id}.bin`, mime, size: 10, label }, ts);
+  const evs = [
+    create('claude', { id: 'Q-AAAAA' }, 1),
+    att('A-C', 'image/png', 4, 'Before: dashed line'),
+    att('A-A', 'video/mp4', 3),
+    att('A-B', 'image/webp', 2, '  '),
+    att('A-D', 'text/markdown', 5),
+    att('A-E', 'audio/x-m4a', 6, 'Click on load'),
+    att('A-F', 'image/svg+xml', 7),
+  ];
+  // whatever order the events arrive in
+  for (const order of [evs, [...evs].reverse()]) {
+    const it = buildState(order).items.get('Q-AAAAA');
+    const by = Object.fromEntries(it.attachments.map((a) => [a.id, a.ref || null]));
+    assert.deepEqual(by, { 'A-B': 'Image 1', 'A-A': 'Video 1', 'A-C': 'Image 2', 'A-D': null, 'A-E': 'Audio 1', 'A-F': null });
+    assert.equal(it.attachments.find((a) => a.id === 'A-C').label, 'Before: dashed line');
+    assert.equal(it.attachments.find((a) => a.id === 'A-B').label, null); // blank is no label
+    assert.equal(mediaByRef(it, 'Fig', '2').id, 'A-C');
+    assert.equal(mediaByRef(it, 'screenshot', 1).id, 'A-B');
+    assert.equal(mediaByRef(it, 'clip', 1).id, 'A-A');
+    assert.equal(mediaByRef(it, 'recording', 1).id, 'A-E');
+    assert.equal(mediaByRef(it, 'image', 3), null);
+  }
+  assert.deepEqual([...'Image 2 vs fig. 1, screenshot #2 and Video 1; not image2x'.matchAll(MEDIA_REF_RE)].map((m) => m[0]), ['Image 2', 'fig. 1', 'screenshot #2', 'Video 1']);
+  assert.equal(mediaKind('image/svg+xml'), null); // never inline: SVG can carry script
+  assert.match(validateEvent(att('A-G', 'image/png', 8, 'x'.repeat(201))), /label too long/);
+  assert.equal(validateEvent(att('A-G', 'image/png', 8, 'Header at 375px')), null);
 });

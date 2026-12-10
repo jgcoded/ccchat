@@ -1,7 +1,7 @@
 import {
   KINDS, HUMAN, AGENTS, CLOSED, PRIORITIES, buildState, makeEvent, newItemId, newMessageId, newAttachmentId,
   byImpact, age, statusLabel, expandTo, parseMentions, agentNames, agentStatus, AGENT_STATE_LABELS,
-  ownersOf, plansOf, planStatus, pingEvents, pingInfo, pingsFor, pingProject, pingHint, LOOK_TAG, SHOW_ME_TEXT, LIMITS,
+  ownersOf, plansOf, planStatus, pingEvents, pingInfo, pingsFor, pingProject, pingHint, LOOK_TAG, SHOW_ME_TEXT, LIMITS, mediaKind, mediaByRef, MEDIA_REF_RE, MEDIA_KINDS,
 } from './model.js';
 import { markdown, esc } from './md.js';
 import { Graph } from './graph.js';
@@ -121,15 +121,16 @@ async function uploadFiles(itemId, messageId, files, ts) {
   const evs = [];
   let i = 0;
   for (const raw of files) {
+    const label = (fileLabels.get(raw) || '').trim().slice(0, LIMITS.label);
     const f = await fitImage(raw);
     if (f.size > LIMITS.attachment) throw new Error(`${f.name} is ${fmtSize(f.size)}; the limit is ${fmtSize(LIMITS.attachment)}`);
     const id = newAttachmentId();
     const mime = f.type || 'application/octet-stream';
     const q = new URLSearchParams({ item_id: itemId, name: f.name, mime });
     await api(`/api/attachments/${id}?${q}`, { method: 'PUT', body: f });
-    // the picture you just sent shows at once, from your own copy
-    if (isImage({ mime })) S.files.set(id, { url: URL.createObjectURL(f), text: null });
-    evs.push(makeEvent(HUMAN, 'attachment.add', { id, item_id: itemId, message_id: messageId, name: f.name, mime, size: f.size }, ts + ++i));
+    // the picture (or video, or recording) you just sent shows at once, from your own copy
+    if (mediaKind(mime)) S.files.set(id, { url: URL.createObjectURL(f), text: null });
+    evs.push(makeEvent(HUMAN, 'attachment.add', { id, item_id: itemId, message_id: messageId, name: f.name, mime, size: f.size, ...(label ? { label } : {}) }, ts + ++i));
   }
   return evs;
 }
@@ -181,10 +182,28 @@ function namePasted(files) {
   });
 }
 
-function pendingHtml(files, attr) {
-  return files.map((f, n) => isImage({ mime: f.type })
-    ? `<span class="pend"><img src="${previewUrl(f)}" alt="${esc(f.name)}" title="${esc(f.name)} · ${fmtSize(f.size)}"><button class="x" ${attr}="${n}" type="button" aria-label="Remove ${esc(f.name)}" title="Remove">×</button></span>`
-    : `<span class="dep">📎 ${esc(f.name)} <span class="muted">${fmtSize(f.size)}</span><button class="x" ${attr}="${n}" type="button" aria-label="Remove ${esc(f.name)}" title="Remove">×</button></span>`).join('');
+// Labels typed under the previews, kept by file until it is sent.
+const fileLabels = new WeakMap();
+
+/**
+ * Previews of files waiting to be sent. A picture, video or recording shows the name it will get
+ * in the item ("Image 4", counting what the item already has), so your text can refer to it, and
+ * a box for an optional label. `list` is 'pending' (reply box) or 'new' (New item dialog).
+ */
+function pendingHtml(files, list, item = null) {
+  const attr = list === 'new' ? 'data-unnew' : 'data-unpend';
+  const next = {};
+  for (const a of item?.attachments || []) if (a.media) next[a.media] = Math.max(next[a.media] || 0, a.n);
+  return files.map((f, n) => {
+    const x = `<button class="x" ${attr}="${n}" type="button" aria-label="Remove ${esc(f.name)}" title="Remove">×</button>`;
+    const kind = mediaKind(f.type);
+    if (!kind) return `<span class="dep">📎 ${esc(f.name)} <span class="muted">${fmtSize(f.size)}</span>${x}</span>`;
+    next[kind] = (next[kind] || 0) + 1;
+    const ref = `${MEDIA_KINDS[kind]} ${next[kind]}`;
+    const look = kind === 'image' ? `<img src="${previewUrl(f)}" alt="${esc(f.name)}">` : `<span class="pico">${kind === 'video' ? '🎬' : '🔊'}<span>${esc(f.name)}</span></span>`;
+    return `<span class="pend-wrap"><span class="pend" title="${esc(f.name)} · ${fmtSize(f.size)}">${look}<span class="pref">${ref}</span>${x}</span>`
+      + `<input class="plabel" data-plabel="${list}:${n}" value="${esc(fileLabels.get(f) || '')}" maxlength="${LIMITS.label}" placeholder="Label (optional)" aria-label="Label for ${ref}" enterkeyhint="done"></span>`;
+  }).join('');
 }
 
 function addPending(files) {
@@ -298,20 +317,26 @@ function threadScroller() {
 }
 let stickBottom = true;
 let seenHeight = 0; // the thread's height when we last scrolled it or saw it scroll
+let readerScrolledAt = 0; // the last wheel, touch or scroll key: scrolling that is the reader's
 function scrollThread(force) {
   const el = threadScroller();
   if (el && (force || stickBottom)) el.scrollTop = el.scrollHeight;
   if (el) seenHeight = el.scrollHeight;
 }
+const byReader = () => { readerScrolledAt = performance.now(); };
+for (const type of ['wheel', 'touchmove', 'mousedown']) document.addEventListener(type, byReader, { capture: true, passive: true });
+document.addEventListener('keydown', (e) => {
+  if (['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(e.key) && !e.target.closest?.('input, textarea, select')) byReader();
+}, true);
 document.addEventListener('scroll', (e) => {
   const el = threadScroller();
   if (e.target !== el) return;
-  // A scroll that comes with a new height is the thread changing under the reader (a picture
-  // taking its height, a re-render), not the reader scrolling up: keep following the bottom.
-  if (el.scrollHeight !== seenHeight) {
-    seenHeight = el.scrollHeight;
-    if (stickBottom) return scrollThread(true);
-  }
+  // A scroll that comes with a new height, and not from the reader's wheel, finger or keys, is
+  // the thread changing under them (a picture taking its height, a re-render): keep following
+  // the bottom if they were.
+  const grew = el.scrollHeight !== seenHeight;
+  seenHeight = el.scrollHeight;
+  if (grew && stickBottom && performance.now() - readerScrolledAt > 600) return scrollThread(true);
   stickBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
 }, true);
 
@@ -441,7 +466,7 @@ function ensureThreadShell() {
 function renderPending() {
   const el = $('#pendingFiles');
   if (!el) return;
-  el.innerHTML = pendingHtml(S.pendingFiles, 'data-unpend');
+  el.innerHTML = pendingHtml(S.pendingFiles, 'pending', S.st.items.get(S.selected));
   el.hidden = !S.pendingFiles.length;
   scrollThread(false); // the previews take room from the thread: keep its last message in view
 }
@@ -545,6 +570,7 @@ function renderThread() {
     // Pictures already in memory are drawn at once, but they only take their height once
     // decoded: keep following the bottom as they do, as showShot does for the ones it loads.
     body.querySelectorAll('img').forEach((img) => img.complete || img.addEventListener('load', () => scrollThread(false), { once: true }));
+    linkMediaRefs(body, i);
     if (lastThread !== i.id) stickBottom = true;
     if (stickBottom) scrollThread(true);
     else sc.scrollTop = keep;
@@ -586,11 +612,11 @@ function dependsOn(item, targetId, seen = new Set()) {
 
 function bubble(author, ts, body, files = [], isBody = false, kind = '', dispatched = false) {
   const mine = author === HUMAN;
-  const shots = files.filter(isImage);
-  const others = files.filter((a) => !isImage(a));
+  const media = files.filter((a) => a.media);
+  const others = files.filter((a) => !a.media);
   // In a reply the pictures come first, then the words about them, as in any chat app.
   // An item's own description leads with its text, which is usually longer.
-  const pics = shots.length ? `<div class="shots${isBody ? '' : ' lead'}">${shots.map(shotCard).join('')}</div>` : '';
+  const pics = media.length ? `<div class="shots${isBody ? '' : ' lead'}">${media.map(mediaCard).join('')}</div>` : '';
   return `<div class="msg${mine ? ' mine' : ''}${isBody ? ' body' : ''}">${av(author, true)}<div class="bubble" ${isBody ? `style="--kc:var(--k-${kind})"` : ''}>
     <div class="who"><b>${esc(author)}</b><span>${age(ts)} ago</span>${dispatched ? '<span class="pill watch" title="Posted from a run ccchat watch started, not from a session you have open">⏰ watch run</span>' : ''}</div>
     ${isBody ? '' : pics}
@@ -601,10 +627,35 @@ function bubble(author, ts, body, files = [], isBody = false, kind = '', dispatc
 }
 
 const isTextFile = (a) => /^(text\/|application\/json)/.test(a.mime) || /\.(md|txt|json|ya?ml|toml|csv|diff|patch|log)$/i.test(a.name);
-const isImage = (a) => /^image\/(png|jpe?g|gif|webp)$/.test(a.mime);
+const isImage = (a) => mediaKind(a.mime) === 'image';
 const AUTO_IMAGE = 3_000_000; // bigger screenshots wait for a tap (phone data)
 function fileCard(a) {
   return `<div class="file" data-file="${a.id}"><div class="fh">📄<span class="n">${esc(a.name)}</span><span class="muted">${fmtSize(a.size)}</span><button class="btn small" data-open-file="${a.id}" type="button">Open</button></div><div class="fb hidden"></div></div>`;
+}
+// Pictures, videos and recordings show inline, each with its name ("Image 3") and label under it,
+// so a message can say which one it means. Tap the name to put it in your reply.
+function mediaCard(a) {
+  const card = a.media === 'image' ? shotCard(a) : playerCard(a);
+  return `<figure class="fig" id="fig-${a.id}">${card}<figcaption><button class="ref" type="button" data-cite="${a.ref}" title="Refer to ${a.ref} in your reply">${a.ref}</button>${a.label ? ` <span class="label">${esc(a.label)}</span>` : ''}</figcaption></figure>`;
+}
+// Video and audio: a placeholder until loaded (same auth as the API, as a blob), then a player.
+function playerCard(a) {
+  const f = S.files.get(a.id);
+  const tag = a.media === 'video' ? 'video' : 'audio';
+  if (f) return `<div class="player ${tag} loaded" data-player="${a.id}"><${tag} src="${f.url}" controls preload="metadata" playsinline title="${esc(a.name)}"></${tag}></div>`;
+  return `<button class="player ${tag}" type="button" data-player="${a.id}" title="${esc(a.name)} · ${fmtSize(a.size)}"><span class="ph">${tag === 'video' ? '▶' : '🔊'} ${esc(a.name)}<br><span class="muted">${fmtSize(a.size)}${a.size > AUTO_IMAGE ? ' · tap to load' : ''}</span></span></button>`;
+}
+async function showPlayer(el, a) {
+  if (!a || el.classList.contains('loaded') || el.classList.contains('loading')) return;
+  el.classList.add('loading');
+  try {
+    await loadFile(a);
+    el.outerHTML = playerCard(a);
+    $(`#fig-${a.id} :is(video, audio)`)?.addEventListener('loadedmetadata', () => scrollThread(false));
+  } catch (err) {
+    el.classList.remove('loading');
+    el.querySelector('.ph')?.insertAdjacentHTML('beforeend', `<br><span class="muted">could not load: ${esc(err.message)}</span>`);
+  }
 }
 // Images show inline in the chat: a placeholder that becomes the picture once loaded
 // (fetched with the same auth as the API, as a blob). Tap to view full screen.
@@ -640,7 +691,7 @@ function openLightbox(a) {
   }
   $('img', lb).src = f.url;
   $('img', lb).alt = a.name;
-  $('.cap', lb).textContent = `${a.name} · ${fmtSize(a.size)} · tap to close`;
+  $('.cap', lb).textContent = `${a.ref ? a.ref + (a.label ? ': ' + a.label : '') + ' · ' : ''}${a.name} · ${fmtSize(a.size)} · tap to close`;
   lb.classList.remove('hidden');
 }
 
@@ -680,6 +731,82 @@ function loadInlineFiles() {
     const a = S.st.attachments.get(el.dataset.shot);
     if (a && (a.size <= AUTO_IMAGE || S.files.has(a.id))) showShot(el, a); // or one you just sent
   });
+  document.querySelectorAll('#tBody button.player').forEach((el) => {
+    const a = S.st.attachments.get(el.dataset.player);
+    if (a && a.size <= AUTO_IMAGE) showPlayer(el, a);
+  });
+}
+
+// "Image 3", "fig. 3", "Video 1" in a message become links to that file in the thread: tap one
+// to scroll to it. Only names this item has are linked, and never inside code.
+function linkMediaRefs(root, item) {
+  if (!item.attachments.some((a) => a.media)) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => n.parentElement.closest('code, pre, a, button, figure, .who, .files') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+  });
+  const nodes = [];
+  const has = new RegExp(MEDIA_REF_RE.source, 'i'); // MEDIA_REF_RE is global: .test() on it would keep its place
+  while (walker.nextNode()) if (has.test(walker.currentNode.data)) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const text = node.data;
+    const frag = document.createDocumentFragment();
+    let at = 0;
+    for (const m of text.matchAll(MEDIA_REF_RE)) {
+      const a = mediaByRef(item, m[1], m[2]);
+      if (!a) continue;
+      frag.append(text.slice(at, m.index));
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'figref';
+      b.dataset.goto = a.id;
+      b.title = `${a.ref}${a.label ? ': ' + a.label : ''} · ${a.name}`;
+      b.textContent = m[0];
+      frag.append(b);
+      at = m.index + m[0].length;
+    }
+    if (!at) continue;
+    frag.append(text.slice(at));
+    node.replaceWith(frag);
+  }
+}
+
+/** Scroll to a picture, video or recording in the thread and flash it; load it if it waits for a tap. */
+function gotoMedia(id) {
+  const fig = document.getElementById(`fig-${id}`);
+  if (!fig) return;
+  const a = S.st.attachments.get(id);
+  const shot = $('button.shot:not(.loaded)', fig);
+  if (shot) showShot(shot, a);
+  const pl = $('button.player', fig);
+  if (pl) showPlayer(pl, a);
+  // Center it in what you can see of the thread: on a phone the reply box sticks over its bottom.
+  // And stop following the bottom: you are reading back now.
+  const sc = threadScroller();
+  stickBottom = false;
+  seenHeight = sc.scrollHeight;
+  const box = sc.getBoundingClientRect();
+  const comp = $('#tComposer');
+  const bottom = comp && getComputedStyle(comp).position === 'sticky' ? comp.getBoundingClientRect().top : box.bottom;
+  const room = bottom - box.top;
+  const r = fig.getBoundingClientRect();
+  // a jump, as chat apps do for a quoted message; the flash shows where you landed
+  sc.scrollTop += r.height + 16 > room ? r.top - box.top - 8 : r.top + r.height / 2 - (box.top + room / 2);
+  fig.classList.remove('flash');
+  void fig.offsetWidth; // restart the animation when tapped twice
+  fig.classList.add('flash');
+}
+
+/** Put "Image 3" into the reply box at the cursor, to talk about that file. */
+function citeInReply(ref) {
+  const ta = $('#reply');
+  if (!ta) return;
+  const { selectionStart: a = ta.value.length, selectionEnd: b = a } = ta;
+  const before = ta.value.slice(0, a);
+  const ins = `${before && !/\s$/.test(before) ? ' ' : ''}${ref} `;
+  ta.value = before + ins + ta.value.slice(b);
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = a + ins.length;
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 // ------------------------------------------------------------------ side: graph + tasks
@@ -1058,7 +1185,7 @@ function commitPill(c) {
 
 function renderNewFiles() {
   const el = $('#newFiles');
-  el.innerHTML = pendingHtml(S.newFiles, 'data-unnew');
+  el.innerHTML = pendingHtml(S.newFiles, 'new');
   el.hidden = !S.newFiles.length;
 }
 function addNewFiles(files) {
@@ -1155,6 +1282,12 @@ document.addEventListener('click', async (e) => {
     if (!fb.classList.contains('hidden')) { fb.classList.add('hidden'); of.textContent = 'Open'; return; }
     return showFile(el, S.st.attachments.get(el.dataset.file));
   }
+  const cite = t.closest('[data-cite]');
+  if (cite) return citeInReply(cite.dataset.cite);
+  const go = t.closest('[data-goto]');
+  if (go) return gotoMedia(go.dataset.goto);
+  const pl = t.closest('button[data-player]');
+  if (pl) return showPlayer(pl, S.st.attachments.get(pl.dataset.player));
   const shot = t.closest('[data-shot]');
   if (shot) {
     const at = S.st.attachments.get(shot.dataset.shot);
@@ -1222,6 +1355,18 @@ document.addEventListener('change', (e) => {
   if (ed.dataset.edit === 'title' && ed.value.trim()) update(i, { title: ed.value.trim() });
   if (ed.dataset.edit === 'dep' && ed.value) post([makeEvent(HUMAN, 'edge.add', { from: i.id, to: ed.value, type: 'depends_on' })]);
 });
+
+// a label typed under a preview stays with its file; Enter there must not send or submit
+document.addEventListener('input', (e) => {
+  const box = e.target.closest?.('[data-plabel]');
+  if (!box) return;
+  const [list, n] = box.dataset.plabel.split(':');
+  const f = (list === 'new' ? S.newFiles : S.pendingFiles)[Number(n)];
+  if (f) fileLabels.set(f, box.value);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.closest?.('[data-plabel]')) { e.preventDefault(); $('#reply')?.focus(); }
+}, true);
 
 // drop files or screenshots on a conversation, or on the New item dialog
 dropZone($('#thread'), (files) => { if (S.st.items.get(S.selected)) addPending(files); });
