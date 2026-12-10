@@ -44,25 +44,12 @@
         <button class="tab" data-side="agents" type="button">Agents</button>
       </div>
       <div id="graphPane" class="graphwrap">
-        <canvas id="graph"></canvas>
         <div class="gtools">
-          <button class="btn small" id="gFit" type="button">Fit</button>
-          <button class="btn small" id="gClosed" type="button">Show done</button>
-          <button class="btn small" id="gPeople" type="button">Show people</button>
+          <button class="btn small" id="gFit" type="button" title="Everything on screen at once; press again to go back to where the work is">Fit</button>
+          <button class="btn small" id="gClosed" type="button">Show all done</button>
           <select class="btn small hidden" id="gPlan" aria-label="Show one plan"></select>
         </div>
-        <div class="legend">
-          <span><i style="background:var(--k-question);border-radius:50%"></i>question</span>
-          <span><i style="background:var(--k-decision);transform:rotate(45deg)"></i>decision</span>
-          <span><i style="background:var(--k-blocker)"></i>blocker</span>
-          <span><i style="background:var(--k-task);border-radius:3px"></i>task</span>
-          <span><i style="background:var(--k-note);border-radius:50%"></i>note</span>
-          <span>→ unblocks</span>
-          <span><i style="border:2px solid var(--accent);background:none;border-radius:50%"></i>needs you</span>
-          <span><i style="border:2px solid var(--ok);background:none;border-radius:3px"></i>ready</span>
-          <span><i style="border:2px solid var(--text);background:var(--k-task);border-radius:3px;width:11px;height:11px"></i>plan goal</span>
-        </div>
-        <div class="tip hidden" id="gTip"></div>
+        <div id="graph" class="flow"></div>
       </div>
       <div id="tasksPane" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
         <div class="boardtools" id="boardTools"></div>

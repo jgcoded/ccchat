@@ -22,7 +22,6 @@ const S = {
   ownAnswer: null, // id of the decision you are writing your own answer for
   side: localStorage.getItem('side') || 'graph',
   showClosed: false,
-  showPeople: false,
   showDone: false,
   boardWho: '',
   plan: localStorage.getItem('plan') || '', // graph: only this plan's items
@@ -825,9 +824,8 @@ function renderSide() {
 }
 
 function renderGraph() {
-  graph ||= new Graph($('#graph'), { onSelect: (id) => select(id, { view: !matchMedia('(min-width: 761px)').matches || document.body.dataset.view !== 'graph' }), tip: $('#gTip') });
-  $('#gClosed').textContent = S.showClosed ? 'Hide done' : 'Show done';
-  $('#gPeople').textContent = S.showPeople ? 'Hide people' : 'Show people';
+  graph ||= new Graph($('#graph'), { onSelect: (id) => select(id, { view: !matchMedia('(min-width: 761px)').matches || document.body.dataset.view !== 'graph' }), avatar: (a) => av(a) });
+  $('#gClosed').textContent = S.showClosed ? 'Show less done' : 'Show all done';
   renderPlanPicker();
   let items = visible();
   if (S.plan) {
@@ -836,20 +834,25 @@ function renderGraph() {
     const ids = new Set(inPlan.map((i) => i.id));
     items = [...inPlan, ...items.filter((i) => !ids.has(i.id) && i.dependents.some((d) => ids.has(d)))];
   }
-  const open = new Set(items.filter((i) => !i.closed).map((i) => i.id));
-  // closed items stay visible while something open still hangs off them
-  const keep = items.filter((i) => S.showClosed || open.has(i.id) || i.dependents.some((d) => open.has(d)) || i.id === S.selected);
-  const ids = new Set(keep.map((i) => i.id));
-  const nodes = keep.map((i) => ({
-    id: i.id, kind: i.kind, title: i.title, closed: i.closed, blocked: i.is_blocked && !i.is_plan, needsMe: needsMe(i), depth: i.depth,
-    goal: i.is_plan, ready: i.ready, who: i.closed ? [] : ownersOf(i, S.st.actors),
-  }));
-  const edges = S.st.edges.filter((e) => ids.has(e.from) && ids.has(e.to)).map((e) => ({ source: e.to, target: e.from, type: 'dep', open: !S.st.items.get(e.to).closed }));
-  if (S.showPeople) {
-    const counts = {};
-    for (const i of keep) for (const a of i.waiting_on) { counts[a] = (counts[a] || 0) + 1; edges.push({ source: i.id, target: `actor:${a}`, type: 'wait' }); }
-    for (const [a, n] of Object.entries(counts)) nodes.push({ id: `actor:${a}`, actor: true, title: a, count: n, depth: 0 });
+  const here = new Set(items.map((i) => i.id));
+  // Open work, and how it got here: everything finished that it stands on, all the way back.
+  // "Show all done" adds finished work that led nowhere still open.
+  const ids = new Set(items.filter((i) => S.showClosed || !i.closed || i.id === S.selected).map((i) => i.id));
+  for (const stack = [...ids]; stack.length; ) {
+    for (const d of S.st.items.get(stack.pop()).depends_on) if (here.has(d) && !ids.has(d)) { ids.add(d); stack.push(d); }
   }
+  const nodes = items.filter((i) => ids.has(i.id)).map((i) => {
+    const plan = i.is_plan ? planStatus(S.st, i.id) : null;
+    return {
+      id: i.id, kind: i.kind, title: i.title, status: i.status, closed: i.closed, created: i.created_at,
+      blocked: i.is_blocked && !i.is_plan, blockedBy: i.blocked_by, needsMe: needsMe(i), ready: i.ready,
+      goal: i.is_plan, progress: plan && { done: plan.done, total: plan.total },
+      who: i.closed ? [] : ownersOf(i, S.st.actors), waitingOn: i.waiting_on,
+      // which chain goes first: the one that needs you, then the one being worked on
+      rank: needsMe(i) ? 3 : i.status === 'in_progress' ? 2 : i.ready ? 1 : 0,
+    };
+  });
+  const edges = S.st.edges.filter((e) => ids.has(e.from) && ids.has(e.to)).map((e) => ({ source: e.to, target: e.from }));
   graph.setData(nodes, edges, S.selected);
 }
 
@@ -870,7 +873,7 @@ function renderPlanPicker() {
 function setPlan(id) {
   S.plan = id || '';
   localStorage.setItem('plan', S.plan);
-  graph?.fit();
+  graph?.reset();
 }
 
 /** A plan's goal: "plan 3/8"; an item in one: the plan's name. In the thread head (`link`), a link to it. */
@@ -1410,12 +1413,11 @@ document.addEventListener('keydown', (e) => {
   if (c && e.key === 'Enter') select(c.dataset.id);
 });
 
-$('#project').onchange = (e) => { S.project = e.target.value; localStorage.setItem('project', S.project); render(); if (graph) graph.fit(); };
+$('#project').onchange = (e) => { S.project = e.target.value; localStorage.setItem('project', S.project); graph?.reset(); render(); };
 $('#search').oninput = (e) => { S.q = e.target.value.trim(); render(); };
 $('#newBtn').onclick = () => openNew();
 $('#gFit').onclick = () => graph?.fit();
 $('#gClosed').onclick = () => { S.showClosed = !S.showClosed; render(); };
-$('#gPeople').onclick = () => { S.showPeople = !S.showPeople; render(); };
 $('#gPlan').onchange = (e) => { setPlan(e.target.value); render(); };
 
 function route() {

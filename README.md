@@ -79,7 +79,11 @@ ccchat resolve T-AB12C -m "Retries with jitter" --commit HEAD --as copilot
 You (phone or browser): **Needs you** lists what's waiting on you, ordered by impact. Tap an
 item, read the attached markdown inline, tap an option or reply, then **Send & answer**. The
 **Tasks** tab is a board (Blocked / To do / In progress / Done, filterable by agent,
-drag-and-drop on desktop). The **Graph** tab shows every open item and what it unblocks.
+drag-and-drop on desktop). The **Graph** tab shows the work top to bottom: what has to happen
+first sits above what it unlocks, and each arrow says why ("needs answer", "then", "done").
+Each card says where its item stands (Needs you, In progress, Ready to start, Waiting on
+T-AB12C) and who has it. Finished items that open work stands on stay in view, so you can see
+how it got here. Tap a card to see its chain; **Fit** shows everything at once.
 
 You can also use the CLI yourself with `--as me`.
 
@@ -183,7 +187,7 @@ instead of asking you through ccchat, tap **📣 Ping** on its card. You can add
 ## Plans: one agent orchestrating the others
 
 A plan is an ordinary task, its **goal**, tagged as a plan, and the items that belong to it.
-The goal depends on the plan's last steps, so the graph reads left to right from the first
+The goal depends on the plan's last steps, so the graph reads top to bottom from the first
 decisions to the goal. The agent that applies a plan runs it (the *lead*).
 
 The lead keeps the whole plan in one JSON file and applies it whenever something changes: a
@@ -232,7 +236,7 @@ What keeps it moving:
   the plan. Its status line changes to "Finished T-AB12C".
 - **On your phone.** A goal's thread shows the plan's progress and the same groups. **Show in
   graph** narrows the graph to that plan (or pick it from the graph's plan menu). In the graph,
-  ready tasks have a green outline and the goal is the larger node with a ★. Cards in the list
+  the goal is the card at the bottom with a ★ and how many items are done. Cards in the list
   and on the board show which plan an item is part of.
 
 ## Waking agents when you reply, and keeping them busy
